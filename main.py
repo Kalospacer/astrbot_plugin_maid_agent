@@ -18,7 +18,8 @@ from quart import jsonify, make_response, request
 from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Star, StarTools
-from astrbot.core.utils.history_saver import persist_agent_history
+from astrbot.api.agents import PlainInput, TextPart, ToolSet, TurnStatus, chain_from_content
+from astrbot.core.astr_agent_runtime.tools.message_tools import SendMessageToUserTool
 
 from .config import (
     ConfigValidationError,
@@ -30,8 +31,6 @@ from .constants import (
     MAID_AGENT_TOOL_NAME,
     MAID_DELIVER_FILE_TOOL_NAME,
     MAID_LIST_AGENTS_TOOL_NAME,
-    MAID_NOTIFICATION_ID_META_KEY,
-    MAID_NOTIFICATION_IDS_META_KEY,
     MAID_READ_TOOL_NAME,
     MAID_REPORT_TOOL_NAME,
     MAID_SEND_MESSAGE_TOOL_NAME,
@@ -67,7 +66,7 @@ from .harness.store import SessionStore
 from .harness.tasks import HUMAN_ACTION_MAX_CHARS, MAID_REPORT_STATES
 from .katex_fonts import materialize_katex_fonts
 from .maid_dispatcher import ensure_default_subagent
-from .toolset_adapter import apply_main_tool_policy
+from .toolset_adapter import _get_runtime_computer_tools, apply_main_tool_policy
 
 __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
@@ -203,7 +202,7 @@ class MaidAgent(Star):
         self._schedule_delayed_tool_options_refresh()
         self._register_web_apis()
         self._materialize_katex_fonts()
-        await ensure_default_subagent(self.context, self.maid_mode_config)
+        await ensure_default_subagent(self.registry.agent_configs, self.maid_mode_config)
         self.registry.recover_open_tasks()
         self.registry.effects.start()
         self._schedule_retention_cleanup()
@@ -558,41 +557,23 @@ class MaidAgent(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug("[maid] 同步配置跳过: %s", exc)
 
-    def _collect_available_tool_names(self) -> list[str]:
-        """枚举当前 AstrBot 已注册的所有工具名（含插件/MCP 工具、内置工具及已选白名单项，排除 5 个 maid 控制工具）。"""
-        names: set[str] = set()
-        for existing in self.maid_mode_config.native_tool_whitelist:
-            if existing and existing.strip():
-                names.add(existing.strip())
-        try:
-            tool_mgr = (
-                self.context.get_llm_tool_manager()
-                if hasattr(self.context, "get_llm_tool_manager")
-                else None
-            )
-            if tool_mgr is not None:
-                for tool in getattr(tool_mgr, "func_list", None) or ():
-                    tname = str(getattr(tool, "name", "") or "").strip()
-                    if tname and tname not in MAID_TOOL_NAMES and tname not in MAID_WORKER_ONLY_TOOL_NAMES:
-                        names.add(tname)
-                iter_builtin = getattr(tool_mgr, "iter_builtin_tools", None)
-                if callable(iter_builtin):
-                    for tool in iter_builtin() or ():
-                        tname = str(getattr(tool, "name", "") or "").strip()
-                        if tname and tname not in MAID_TOOL_NAMES:
-                            names.add(tname)
-                else:
-                    for tool in (getattr(tool_mgr, "builtin_func_list", None) or {}).values():
-                        tname = str(getattr(tool, "name", "") or "").strip()
-                        if tname and tname not in MAID_TOOL_NAMES:
-                            names.add(tname)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[maid] 收集可用工具名失败: %s", exc)
+    def _collect_available_tool_names(self, request_tools: ToolSet | None = None) -> list[str]:
+        """合并已保存项、当前注册工具与 4.30.2 的原生工具选项。"""
+        settings = self.context.get_config().get("provider_settings", {})
+        runtime = settings.get("computer_use_runtime", "none")
+        tools = self.context.get_llm_tool_manager().get_registered_tools()
+        names = {tool.name for tool in tools}
+        names.update(_get_runtime_computer_tools(runtime, settings))
+        names.add(SendMessageToUserTool().name)
+        if request_tools is not None:
+            names.update(tool.name for tool in request_tools.tools)
+        names -= MAID_TOOL_NAMES | MAID_WORKER_ONLY_TOOL_NAMES | {MAID_DELIVER_FILE_TOOL_NAME}
+        names.update(name.strip() for name in self.maid_mode_config.native_tool_whitelist if name.strip())
         return sorted(names)
 
-    def _refresh_tool_whitelist_schema_options(self) -> list[str]:
-        """将当前可用工具名列表实时写入本地 schema 缓存与 AstrBot 插件配置 schema.options。"""
-        options = self._collect_available_tool_names()
+    def _refresh_tool_whitelist_schema_options(self, request_tools: ToolSet | None = None) -> list[str]:
+        """同步插件管理页和控制台使用的白名单选项。"""
+        options = self._collect_available_tool_names(request_tools)
         schema_cache = _load_settings_schema()
         if isinstance(schema_cache, dict) and isinstance(
             schema_cache.get("native_tool_whitelist"), dict
@@ -625,13 +606,26 @@ class MaidAgent(Star):
     async def _on_main_llm_request(self, _event, req) -> None:
         """主模型（大小姐）请求的 maid 模式处理：工具可见性策略 + 原始请求 dump。
 
-        maid 子代理直接走 ``ToolLoopAgentRunner``（``maid_dispatcher._build_runner``），
-        不经过 ``OnLLMRequestEvent`` 管道钩子，因此这里只影响主模型的请求，不会剥掉
-        maid 自己的工具。dump 放在策略之后，日志里看到的就是过滤后的工具列表。
-        配置实时读取：改配置后下一次请求立即生效，无需重启。
+        管家使用独立工具表，不经过这个请求钩子。
         """
+        note = _event.get_extra("agent_metadata", {}).get("maid_notification")
+        if note is not None:
+            if (
+                not self.registry.epoch_active(_event.unified_msg_origin, note["epoch"])
+                or await self.context.conversation_manager.get_curr_conversation_id(
+                    _event.unified_msg_origin
+                ) != note["conversation_id"]
+            ):
+                _event.stop_event()
+                return
+            req.contexts.append({"role": "assistant", "content": note["summary"]})
+            req.extra_user_content_parts.append(TextPart(text=note["instruction"]).mark_as_temp())
+            req.func_tool = ToolSet(
+                [SendMessageToUserTool()] if _event.platform_meta.support_proactive_message else []
+            )
+            return
         self._sync_config_from_store()
-        self._refresh_tool_whitelist_schema_options()
+        self._refresh_tool_whitelist_schema_options(req.func_tool)
         cfg = self.maid_mode_config
         if req.func_tool is not None:
             apply_main_tool_policy(
@@ -759,144 +753,57 @@ class MaidAgent(Star):
         return "\n".join(lines)
 
     async def _relay_report(self, task: dict, report: dict, kind: str, key: str) -> bool:
-        """唤醒大小姐转述管家的上报；返回是否真的唤醒了。
-
-        这条路径绕开 pipeline 自己起主 agent，所以必须自己拿 UMO 的 session
-        lock：管家随时可能在用户正说话的回合中间上报，不排队就会有两个 runner
-        同时读写同一份 conversation history。
-        """
-        from astrbot.core.agent.tool import ToolSet
-        from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
-        from astrbot.core.cron.events import CronMessageEvent
-        from astrbot.core.platform.message_session import MessageSession as _MS
-        from astrbot.core.provider.entities import ProviderRequest
-        from astrbot.core.tools.message_tools import SendMessageToUserTool
-        from astrbot.core.utils.active_event_registry import active_event_registry
-        from astrbot.core.utils.session_lock import session_lock_manager
-
-        from .harness.events_shim import ScopedContext
-
-        umo = task["umo"]
-        cancelled = {"value": False}
-
-        def delivery_allowed() -> bool:
-            return not cancelled["value"] and self.registry.epoch_active(umo, task["epoch"])
-
-        ctx = ScopedContext(self.context, delivery_allowed)
-        session = _MS.from_str(umo)
-        summary = self._relay_notice(task, report, kind)
-        extras = {
-            MAID_NOTIFICATION_IDS_META_KEY: [key],
-            "background_task_results": [
-                {
-                    "task_id": task["taskId"],
-                    "description": task["description"],
-                    "status": report["state"],
-                    "result": report["summary"],
-                }
-            ],
-        }
-        cron_event = CronMessageEvent(
-            context=ctx,
-            session=session,
-            message=summary,
-            extras=extras,
-            message_type=session.message_type,
+        """在原主会话转述，核对任务和会话后只投递一份结果。"""
+        umo, cid = task["umo"], task["conversationId"]
+        manager = self.context.conversation_manager
+        if (
+            not self.registry.epoch_active(umo, task["epoch"])
+            or await manager.get_curr_conversation_id(umo) != cid
+        ):
+            self._record_receipt(key)
+            return False
+        instruction = (
+            "请用自己的口吻把管家的问题转达给用户。"
+            if kind == "question"
+            else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
         )
-        runner_holder = {}
-
-        def stop_relay():
-            cancelled["value"] = True
-            runner = runner_holder.get("runner")
-            if runner is not None:
-                runner.request_stop()
-
-        active_event_registry.register(cron_event)
-        active_event_registry.register_agent_stop_callback(cron_event, stop_relay)
+        run = await self.context.agent.run_turn(
+            umo=umo,
+            conversation_id=cid,
+            input_message=[PlainInput(text="Output your last task result below.")],
+            metadata={"maid_notification": {
+                "epoch": task["epoch"],
+                "conversation_id": cid,
+                "summary": self._relay_notice(task, report, kind),
+                "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
+            }},
+            send_to_user=False,
+        )
+        outputs = []
         try:
-            async with session_lock_manager.acquire_lock(umo):
-                if not delivery_allowed() or self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (key,)).fetchone():
-                    return False
-                conversation_id = await ctx.conversation_manager.get_curr_conversation_id(umo)
-                if conversation_id != task["conversationId"]:
-                    self._record_receipt(key)
-                    return False
-                conv = await ctx.conversation_manager.get_conversation(umo, conversation_id)
-                if conv is None:
-                    return False
-                req = ProviderRequest()
-                req.conversation = conv
-                req.contexts = json.loads(conv.history or "[]")
-                # 转述要求放正文而非 system_prompt：system_prompt 是人格区，一次性
-                # 任务指令混进去会污染人设；正文只随本轮请求生效，且不会落历史。
-                lead = (
-                    "管家执行任务时有一个问题需要用户回答，下面是它的通知。请用你自己的口吻把问题转达给用户。"
-                    if kind == "question"
-                    else "管家上报了任务状态，下面是它的通知。请用你自己的口吻向用户简短转述报告内容，不要展开复述中间过程。"
-                )
-                req.prompt = (
-                    f"{lead}直接把转述写成正文回复即可，正文会自动送达用户；"
-                    "仅在需要附带媒体文件时才调用 send_message_to_user。\n\n"
-                    f"{summary}"
-                )
-                req.func_tool = ToolSet()
-                send_tool = ctx.get_llm_tool_manager().get_builtin_tool(SendMessageToUserTool)
-                if send_tool is not None:
-                    req.func_tool.add_tool(send_tool)
-                from .toolset_adapter import _load_provider_settings, load_execution_settings
-
-                settings = load_execution_settings(ctx, umo)
-                # 只传长期存在的字段：压缩设置交给宿主按 provider_settings 组装，
-                # 避免依赖较新版本才有的框架内部模块。
-                config = MainAgentBuildConfig(
-                    tool_call_timeout=settings["tool_call_timeout"],
-                    tool_schema_mode=settings["tool_schema_mode"],
-                    streaming_response=False,
-                    provider_settings=_load_provider_settings(ctx, umo),
-                )
-                result_build = await build_main_agent(event=cron_event, plugin_context=ctx, config=config, req=req)
-                if result_build is None:
-                    return False
-                # build_main_agent 会把人格工具集并进来，管家专用工具要再剔除一次。
-                if result_build.provider_request.func_tool is not None:
-                    for name in MAID_WORKER_ONLY_TOOL_NAMES:
-                        result_build.provider_request.func_tool.remove_tool(name)
-                runner = result_build.agent_runner
-                runner_holder["runner"] = runner
-                if cancelled["value"]:
-                    runner.request_stop()
-                    return False
-                while not runner.done():
-                    async for _ in runner.step():
-                        pass
-                llm_resp = runner.get_final_llm_resp()
-                relay = (getattr(llm_resp, "completion_text", "") or "").strip() if llm_resp else ""
-                history_summary = f"{summary}\n\n主 Agent 处理结果：{relay}" if relay else summary
-                if not delivery_allowed():
-                    return False
-                if relay and not getattr(cron_event, "_has_send_oper", False):
-                    # 大小姐经常把转述直接写成正文而不是调 send_message_to_user。
-                    # 这条路径自起 agent、不接 pipeline 的 RespondStage，不自己投递
-                    # 这段话就石沉大海——任务跑完聊天里什么都不会出现。
-                    from astrbot.api.event import MessageChain
-
-                    await ctx.send_message(umo, MessageChain().message(relay))
-                await persist_agent_history(
-                    ctx.conversation_manager,
-                    event=cron_event,
-                    req=result_build.provider_request,
-                    summary_note=history_summary,
-                )
-                persisted = await ctx.conversation_manager.get_conversation(umo, conversation_id)
-                history = json.loads(persisted.history or "[]") if persisted else []
-                if history and isinstance(history[-1], dict):
-                    history[-1][MAID_NOTIFICATION_IDS_META_KEY] = [key]
-                    history[-1][MAID_NOTIFICATION_ID_META_KEY] = key
-                    await ctx.conversation_manager.update_conversation(umo, conversation_id, history=history)
-                self._record_receipt(key)
-            return True
-        finally:
-            active_event_registry.unregister(cron_event)
+            async for event in run.events():
+                if event.type == "output.ready":
+                    outputs.append(event.payload)
+            result = await run.result()
+        except asyncio.CancelledError:
+            await run.cancel()
+            raise
+        if result.status != TurnStatus.COMPLETED:
+            return False
+        if (
+            not self.registry.epoch_active(umo, task["epoch"])
+            or await manager.get_curr_conversation_id(umo) != cid
+        ):
+            self._record_receipt(key)
+            return False
+        outputs = [item for item in outputs if item.target_umo == umo]
+        # 调用了发送工具时不再发正文，沿用旧转述路径的去重行为。
+        deliver = [item for item in outputs if item.source == "tool"] or outputs
+        for item in deliver:
+            if not await self.context.send_message(umo, chain_from_content(item.content)):
+                raise RuntimeError("管家转述未投递到原会话")
+        self._record_receipt(key)
+        return bool(deliver)
 
     def _record_receipt(self, key: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))

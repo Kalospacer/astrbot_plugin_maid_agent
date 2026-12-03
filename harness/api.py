@@ -219,10 +219,8 @@ class ApiProxy:
         driver = self.registry.drivers.get(session_id)
         agent_name = (driver.agent_name if driver else "") or str(meta.get("agentName") or "")
         try:
-            handoff, _ = self.registry.resolve_handoff(
-                agent_name
-            )
-            handoff_provider = str(getattr(handoff, "provider_id", None) or "")
+            worker, _ = await self.registry.resolve_worker(agent_name)
+            handoff_provider = str(worker["provider_id"] or "")
         except Exception as exc:  # noqa: BLE001
             logger.warning("[maid] 解析会话 agent 失败: session=%s agent=%s err=%s", session_id[:8], agent_name, exc)
 
@@ -491,30 +489,16 @@ class ApiProxy:
         return {"items": [self._decision_view(item) for item in decisions]}
 
 
-    def _preset_entries(self) -> list[dict]:
-        entries: dict[str, dict] = {}
-        try:
-            orchestrator = getattr(self.registry.context, "subagent_orchestrator", None)
-            handoffs = getattr(orchestrator, "handoffs", None) or []
-            for handoff in handoffs:
-                agent = getattr(handoff, "agent", None)
-                if agent is None:
-                    continue
-                name = str(getattr(agent, "name", "") or "")
-                if not name:
-                    continue
-                entries[name] = {
-                    "id": name,
-                    "trust": "system",
-                    "name": name,
-                }
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[maid] 读取 subagent 列表失败: %s", exc)
-        allowed = set(getattr(self.registry.config, "allowed_agent_names", ()))
-        return sorted((entry for name, entry in entries.items() if name in allowed), key=lambda e: e["id"])
+    async def _preset_entries(self) -> list[dict]:
+        allowed = set(self.registry.config.allowed_agent_names)
+        names = {
+            entry.name for entry in await self.registry.agent_configs.list()
+            if entry.runtime == "astrbot" and entry.enabled and entry.name in allowed
+        }
+        return [{"id": name, "trust": "system", "name": name} for name in sorted(names)]
 
     async def preset_list(self, payload: dict) -> dict:
-        return {"presets": self._preset_entries(), "authorable": False, "hasDocument": False}
+        return {"presets": await self._preset_entries(), "authorable": False, "hasDocument": False}
 
     async def preset_select(self, payload: dict) -> dict:
         session_id = str(payload.get("sessionId") or "")
@@ -526,11 +510,12 @@ class ApiProxy:
                 "会话已开始对话，不能更换 agent 组合。",
                 {"sessionId": session_id, "agentPreset": preset},
             )
-        if not preset or preset not in {entry["id"] for entry in self._preset_entries()}:
+        entries = await self._preset_entries()
+        if not preset or preset not in {entry["id"] for entry in entries}:
             raise RpcError(
                 "agent-preset-not-found",
                 f"未知的 agent 组合: {preset}",
-                {"agentPreset": preset, "available": [e["id"] for e in self._preset_entries()]},
+                {"agentPreset": preset, "available": [e["id"] for e in entries]},
             )
         log.update_meta(agentName=preset)
         header = log.load_header() or {}

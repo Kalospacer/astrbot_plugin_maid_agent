@@ -4,7 +4,7 @@ description: "大小姐+管家双代理角色扮演：大小姐只负责聊天�
 author: "Kalo"
 repo: "https://github.com/Kalospacer/astrbot_plugin_maid_agent"
 display_name: "代理女仆"
-astrbot_version: ">=4.27.3"
+astrbot_version: ">=4.30.2"
 # ============================================================
 # 依赖说明
 # ============================================================

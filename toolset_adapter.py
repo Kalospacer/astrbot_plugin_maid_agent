@@ -1,17 +1,4 @@
-"""
-大小姐管家模式插件 - 1.3.0 Child Toolset Adapter & Memory
-
-职责：
-- 在插件内复现 AstrBot ``FunctionToolExecutor._build_handoff_toolset`` 的工具选择
-  规则，避免继续依赖 Core 私有方法。
-- 从 child 工具集中移除全部 ``maid_*`` 控制面工具和所有 ``transfer_to_*``
-  handoff 工具，禁止递归调度。
-- 对 ``memory_agent_names`` 命中的 agent 自动补齐 AstrBot 原生 Read/Write/Edit
-  文件工具（仍走原始权限检查）。
-- 实时加载 ``MEMORY.md``，最多内联 200 行且不超过 25000 bytes；超限提示拆分
-  topic 文件。不实现 Claude 的 memory snapshot。
-- memory 以 ``UMO + agent_name`` 隔离；不随 30 天 transcript retention 删除。
-"""
+"""分开大小姐和管家的工具，并按管家配置提供独立记忆。"""
 
 from __future__ import annotations
 
@@ -22,14 +9,18 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 from astrbot.api.star import StarTools
-from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.tools import computer_tools as ct
+from astrbot.api.agents import FunctionTool, ToolSet
+from astrbot.core.astr_agent_runtime.tools import computer_tools as ct
+from astrbot.core.astr_agent_runtime.tools.subagent import SUBAGENT_TOOL_NAMES
+from astrbot.core.config.agent_runner import resolve_context_compression_config
+from astrbot.core.resource_settings import resolve_tools
+from astrbot.core.star.agent_capabilities import filter_tools
 
 if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
     from astrbot.api.star import Context
-    from astrbot.core.agent.handoff import HandoffTool
 
-from .config import _safe_float, _safe_int
+from .config import _safe_int
 from .constants import (
     MAID_AGENT_TOOL_NAME,
     MAID_DELIVER_FILE_TOOL_NAME,
@@ -43,7 +34,7 @@ MEMORY_INDEX_FILENAME = "MEMORY.md"
 MEMORY_MAX_LINES = 200
 MEMORY_MAX_BYTES = 25_000
 
-_RECURSION_TOOL_NAMES = MAID_TOOL_NAMES
+_RECURSION_TOOL_NAMES = frozenset(MAID_TOOL_NAMES) | SUBAGENT_TOOL_NAMES
 _HANDOFF_TOOL_PREFIX = "transfer_to_"
 
 _FILE_TOOL_CLASS_NAMES = ("FileReadTool", "FileWriteTool", "FileEditTool")
@@ -59,7 +50,8 @@ _SANDBOX_TOOL_CLASS_NAMES = (
     "GrepTool",
 )
 _LOCAL_TOOL_CLASS_NAMES = (
-    "ExecuteShellTool",
+    "LocalExecuteShellTool",
+    "ShellSessionTool",
     "LocalPythonTool",
     "FileReadTool",
     "FileWriteTool",
@@ -74,7 +66,7 @@ _CUA_TOOL_CLASS_NAMES = (
 
 
 def _is_handoff_tool(tool: FunctionTool) -> bool:
-    return tool.name.startswith(_HANDOFF_TOOL_PREFIX)
+    return tool.name in SUBAGENT_TOOL_NAMES or tool.name.startswith(_HANDOFF_TOOL_PREFIX)
 
 
 def _is_recursion_tool(tool: FunctionTool) -> bool:
@@ -140,107 +132,47 @@ def apply_main_tool_policy(
     return toolset
 
 
-def _get_builtin_file_tools(context: Context) -> dict[str, FunctionTool]:
+def _get_builtin_file_tools() -> dict[str, FunctionTool]:
     """Resolve the AstrBot builtin file tools (read/write/edit) by class.
 
     These are the same tools the main agent gets in local computer-use mode, so
     they already carry the platform's permission/audit machinery.
     """
-    tool_mgr = context.get_llm_tool_manager()
-    if tool_mgr is None:
-        return {}
-    result: dict[str, FunctionTool] = {}
-    for class_name in _FILE_TOOL_CLASS_NAMES:
-        cls = getattr(ct, class_name, None)
-        if cls is None:
-            continue
-        try:
-            tool = tool_mgr.get_builtin_tool(cls)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[大小姐模式] 获取内置文件工具失败: %s err=%s", class_name, exc
-            )
-            continue
-        if tool is not None and getattr(tool, "active", True):
-            result[tool.name] = tool
-    return result
+    tools = [getattr(ct, name)() for name in _FILE_TOOL_CLASS_NAMES]
+    return {tool.name: tool for tool in tools if tool.active}
 
 
 def build_child_toolset(
     context: Context,
     *,
-    handoff: HandoffTool,
+    selection: list[str] | None,
+    event: AstrMessageEvent,
     umo: str,
     agent_name: str,
     memory_agent_names: list[str] | None,
 ) -> ToolSet | None:
-    """Build a sanitized child toolset, reproducing AstrBot's handoff selection.
-
-    Replicates ``FunctionToolExecutor._build_handoff_toolset``:
-    - ``tools=None`` means "all tools except handoffs", including runtime
-      computer-use tools.
-    - A list of names resolves registered + runtime tools.
-    - Empty list means no tools.
-
-    Then strips recursion/handoff tools and optionally augments with file tools
-    for memory-enabled agents.
-    """
+    """从已启用的工具解析管家自己的选择，不继承大小姐过滤后的工具表。"""
     provider_settings = _load_provider_settings(context, umo)
     runtime = str(provider_settings.get("computer_use_runtime", "local"))
     tool_mgr = context.get_llm_tool_manager()
-    runtime_computer_tools = _get_runtime_computer_tools(runtime, tool_mgr, provider_settings)
-
-    raw_tools = getattr(handoff.agent, "tools", None)
-    toolset = ToolSet()
-
-    if raw_tools is None:
-        handoff_names = {
-            t.name for t in (tool_mgr.func_list if tool_mgr else []) if _is_handoff_tool(t)
-        }
-        full = tool_mgr.get_full_tool_set() if tool_mgr else ToolSet()
-        for registered in full.tools:
-            if registered.name in handoff_names:
-                continue
-            if getattr(registered, "active", True):
-                toolset.add_tool(registered)
-        for rt_tool in runtime_computer_tools.values():
-            toolset.add_tool(rt_tool)
-    elif raw_tools:
-        for item in raw_tools:
-            if isinstance(item, FunctionTool):
-                toolset.add_tool(item)
-                continue
-            name = str(item).strip()
-            if not name:
-                continue
-            registered = tool_mgr.get_func(name) if tool_mgr else None
-            if registered and getattr(registered, "active", True):
-                toolset.add_tool(registered)
-                continue
-            rt_tool = runtime_computer_tools.get(name)
-            if rt_tool is not None:
-                toolset.add_tool(rt_tool)
-
+    runtime_tools = _get_runtime_computer_tools(runtime, provider_settings)
+    plugin_tools = filter_tools(event, tool_mgr.get_full_tool_set())
+    toolset = ToolSet(resolve_tools(selection, [*plugin_tools.tools, *runtime_tools.values()]))
     sanitized = _sanitize_child_toolset(toolset)
-
-    # 上报与按需读取是管家的工作方式本身，不受 subagent 的工具配置限制。
     for name in MAID_WORKER_ONLY_TOOL_NAMES:
-        worker_tool = tool_mgr.get_func(name) if tool_mgr else None
+        worker_tool = tool_mgr.get_func(name)
         if worker_tool is not None:
             sanitized = sanitized or ToolSet()
             sanitized.add_tool(worker_tool)
-
     if _agent_memory_enabled(memory_agent_names, agent_name):
-        sanitized = _augment_with_file_tools(sanitized, context)
-
+        sanitized = _augment_with_file_tools(sanitized)
     return sanitized
 
 
 def _augment_with_file_tools(
     toolset: ToolSet | None,
-    context: Context,
 ) -> ToolSet | None:
-    file_tools = _get_builtin_file_tools(context)
+    file_tools = _get_builtin_file_tools()
     if not file_tools:
         return toolset
     result = toolset if toolset is not None else ToolSet()
@@ -267,64 +199,16 @@ def _load_provider_settings(context: Context, umo: str) -> dict[str, Any]:
     return settings if isinstance(settings, dict) else {}
 
 
-_COMPRESSION_KEYS: dict[str, tuple[str, ...]] = {
-    "max_turns": ("max_turns", "max_context_length"),
-    "trim_turns": ("trim_turns", "dequeue_context_length"),
-    "overflow_strategy": ("overflow_strategy", "context_limit_reached_strategy"),
-    "instruction": ("instruction", "llm_compress_instruction"),
-    "keep_recent_ratio": ("keep_recent_ratio", "llm_compress_keep_recent_ratio"),
-    "provider_id": ("provider_id", "llm_compress_provider_id"),
-    "fallback_max_tokens": ("fallback_max_tokens", "fallback_max_context_tokens"),
-}
-
-
-def _pick(source: dict[str, Any], key: str, default: Any) -> Any:
-    for name in _COMPRESSION_KEYS[key]:
-        value = source.get(name)
-        if value is not None:
-            return value
-    return default
-
-
-def _compression_settings(source: dict[str, Any]) -> dict[str, Any]:
-    """把压缩设置映射为子代理 runner 的构建参数。
-
-    迁移后的 agent_runner.config.compression 与迁移前的 provider_settings 旧键
-    语义相同、键名不同，用同一张别名表读取，避免维护两份映射。
-    """
-    max_turns = _safe_int(_pick(source, "max_turns", -1), -1)
-    trim_turns = _safe_int(_pick(source, "trim_turns", 1), 1)
-    dequeue_turns = min(max(1, trim_turns), max_turns - 1 if max_turns > 0 else trim_turns)
-    return {
-        "context_limit_reached_strategy": str(
-            _pick(source, "overflow_strategy", "") or "truncate_by_turns"
-        ),
-        "llm_compress_instruction": str(_pick(source, "instruction", "") or ""),
-        "llm_compress_keep_recent_ratio": _safe_float(_pick(source, "keep_recent_ratio", 0.15), 0.15),
-        "llm_compress_provider_id": str(_pick(source, "provider_id", "") or ""),
-        "max_context_length": max_turns,
-        "dequeue_context_length": max(1, dequeue_turns),
-        "fallback_max_context_tokens": _safe_int(
-            _pick(source, "fallback_max_tokens", 128000), 128000
-        ),
-    }
-
-
 def load_execution_settings(context: Context, umo: str) -> dict[str, Any]:
-    """子代理执行设置，兼容框架迁移前后的两种配置布局。
-
-    框架把压缩设置从 ``provider_settings`` 迁进 ``agent_runner.config``，迁移会删掉
-    旧键；不同发行版本落在迁移前后，两套都要读。这里不调用框架内部模块，避免绑定
-    单一框架版本。
-    """
+    """读取 AstrBot 4.30.2 的管家执行设置。"""
     config = context.get_config(umo=umo)
     if not isinstance(config, dict):
         config = {}
     provider_settings = config.get("provider_settings") or {}
-    runner = (config.get("agent_runner") or {}).get("config") or {}
+    runner = (config.get("agent") or {}).get("config") or {}
     misc = runner.get("misc") or {}
     compression = runner.get("compression") or {}
-    settings = _compression_settings(compression or provider_settings)
+    settings = resolve_context_compression_config(compression)
     settings["streaming_response"] = bool(provider_settings.get("streaming_response", False))
     settings["tool_call_timeout"] = _safe_int(
         misc.get("tool_call_timeout", provider_settings.get("tool_call_timeout", 60)), 60
@@ -336,45 +220,19 @@ def load_execution_settings(context: Context, umo: str) -> dict[str, Any]:
 
 
 def _get_runtime_computer_tools(
-    runtime: str,
-    tool_mgr,
-    provider_settings: dict[str, Any],
+    runtime: str, provider_settings: dict[str, Any]
 ) -> dict[str, FunctionTool]:
-    """Replicate FunctionToolExecutor._get_runtime_computer_tools without
-    calling the private method."""
-    if tool_mgr is None:
-        return {}
-    booter = ""
-    sandbox_cfg = provider_settings.get("sandbox", {})
-    if isinstance(sandbox_cfg, dict):
-        booter = str(sandbox_cfg.get("booter", "") or "").lower()
-
-    def _get(cls) -> FunctionTool | None:
-        try:
-            return tool_mgr.get_builtin_tool(cls)
-        except Exception:  # noqa: BLE001
-            return None
-
-    tools: dict[str, FunctionTool] = {}
-
-    def _add_tools(class_names: tuple[str, ...]) -> None:
-        for class_name in class_names:
-            cls = getattr(ct, class_name, None)
-            if cls is None:
-                continue
-            tool = _get(cls)
-            if tool is not None:
-                tools[tool.name] = tool
-
+    """构造 AstrBot 4.30.2 对应运行环境的原生工具。"""
     if runtime == "sandbox":
-        _add_tools(_SANDBOX_TOOL_CLASS_NAMES)
-        if booter == "cua":
-            _add_tools(_CUA_TOOL_CLASS_NAMES)
-        return tools
-    if runtime == "local":
-        _add_tools(_LOCAL_TOOL_CLASS_NAMES)
-        return tools
-    return {}
+        names = _SANDBOX_TOOL_CLASS_NAMES
+        if provider_settings.get("sandbox", {}).get("booter") == "cua":
+            names += _CUA_TOOL_CLASS_NAMES
+    elif runtime == "local":
+        names = _LOCAL_TOOL_CLASS_NAMES
+    else:
+        return {}
+    tools = [getattr(ct, name)() for name in names]
+    return {tool.name: tool for tool in tools if tool.active}
 
 
 _UMO_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")

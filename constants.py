@@ -29,8 +29,6 @@ MAID_WORKER_ONLY_TOOL_NAMES = frozenset({MAID_REPORT_TOOL_NAME, MAID_READ_TOOL_N
 
 USER_INPUT_BLOCK_LABEL = "对方原话"
 MISTRESS_REQUEST_BLOCK_LABEL = "大小姐请求"
-MAID_NOTIFICATION_ID_META_KEY = "_maid_notification_id"
-MAID_NOTIFICATION_IDS_META_KEY = "_maid_notification_ids"
 
 DASHBOARD_UMO = "dashboard:FriendMessage:dashboard"
 

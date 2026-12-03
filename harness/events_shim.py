@@ -38,6 +38,7 @@ def identity_from_event(event: Any) -> dict:
         "supportStreamingMessage": bool(getattr(platform_meta, "support_streaming_message", False)),
         "supportProactiveMessage": bool(getattr(platform_meta, "support_proactive_message", False)),
         "role": str(getattr(event, "role", "member") or "member"),
+        "canUseAdminRole": event.get_extra("_api_key_allow_admin_role"),
         "messageStr": str(getattr(message_obj, "message_str", "") or ""),
     }
 
@@ -151,7 +152,9 @@ class MaidAgentEvent(CoreAstrMessageEvent):
         self.is_wake = True
         self.is_at_or_wake_command = True
         self.call_llm = False
-        self.plugins_name = None
+        enabled_plugins = context.get_config(umo=unified_msg_origin).get("plugin_set", ["*"])
+        self.plugins_name = None if enabled_plugins == ["*"] else list(enabled_plugins)
+        self.set_extra("_api_key_allow_admin_role", identity.get("canUseAdminRole"))
         self._maid_context = context
         self._maid_umo = unified_msg_origin
 

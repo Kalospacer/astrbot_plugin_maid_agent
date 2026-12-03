@@ -23,10 +23,12 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from astrbot.api.agents import MessageCompleted, ReasoningDelta, TextDelta
 from astrbot.api.event import MessageChain
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.message.components import File, Image
 
+from ..config import MAID_AGENT_PERSONA
 from ..constants import DASHBOARD_UMO
 from . import contracts as c
 from . import tools_view
@@ -90,29 +92,6 @@ def transient(error: BaseException | str) -> bool:
     else:
         text = str(error)
     return bool(_TRANSIENT_ERROR_RE.search(text))
-
-
-def _chain_text(chain: Any) -> str:
-    """从 MessageChain 提取纯文本（Plain/Text 段）。"""
-    if chain is None:
-        return ""
-    segments = getattr(chain, "chain", None)
-    if not segments:
-        return ""
-    parts = []
-    for seg in segments:
-        text = getattr(seg, "text", None)
-        if isinstance(text, str):
-            parts.append(text)
-            continue
-        think = getattr(seg, "think", None)
-        if isinstance(think, str):
-            parts.append(think)
-    return "".join(parts)
-
-
-def _is_reasoning_chain(chain: Any) -> bool:
-    return getattr(chain, "type", None) == "reasoning"
 
 
 def _tool_call_fields(tc: Any) -> tuple[str, str, str]:
@@ -535,7 +514,7 @@ class SessionDriver:
             raise ValueError("会话缺少配置的管家名称。")
         umo = self.umo
 
-        handoff, resolved_name = self.registry.resolve_handoff(agent_name)
+        worker, resolved_name = await self.registry.resolve_worker(agent_name)
         meta = self.log.load_meta()
         child_event = self.registry.build_child_event(
             umo,
@@ -558,7 +537,7 @@ class SessionDriver:
 
         provider_id = (
             self.provider_id
-            or getattr(handoff, "provider_id", None)
+            or worker["provider_id"]
             or await context.get_current_chat_provider_id(umo)
         )
         provider = context.get_provider_by_id(provider_id)
@@ -567,16 +546,16 @@ class SessionDriver:
             await self._emit_end(turn, reason)
             return {"status": "failed", "result": "", "error": f"未找到子 agent provider: {provider_id}"}
 
-        toolset = self.registry.build_toolset(handoff=handoff, umo=umo, agent_name=resolved_name)
+        toolset = self.registry.build_toolset(selection=worker["tools"], event=child_event, umo=umo, agent_name=resolved_name)
 
         context_state = ContextState(self.log.db, self.session_id)
         initial_contexts = context_state.messages()
         if not initial_contexts:
             from ..maid_dispatcher import _normalize_begin_dialogs
 
-            initial_contexts = _normalize_begin_dialogs(getattr(handoff.agent, "begin_dialogs", None))
+            initial_contexts = _normalize_begin_dialogs(worker["begin_dialogs"])
 
-        system_prompt = self.registry.build_system_prompt(handoff, umo, resolved_name)
+        system_prompt = self.registry.build_system_prompt(worker["system_prompt"], umo, resolved_name)
 
         prompt_text = self._prompt_text_of_last_user_message()
         image_paths = self.registry.image_paths_for_message(self.session_id, self.log.read_events())
@@ -643,11 +622,11 @@ class SessionDriver:
                 hooks.begin_step()
                 async with self.log.lock:
                     await self._emit("step/start", {"turn": turn, "step": step_idx})
-                chunk_index: dict[str, int] = {}
+                chunk_index: dict[tuple[str, int], int] = {}
                 has_response = False
                 try:
                     async for resp in runner.step():
-                        has_response = has_response or getattr(resp, "type", "") == "llm_result"
+                        has_response = has_response or isinstance(resp, MessageCompleted)
                         await self._consume_response(resp, turn, step_idx, chunk_index)
                         if stop_requested_flag():
                             runner.request_stop()
@@ -739,25 +718,18 @@ class SessionDriver:
     async def _emit_end(self, turn: int, reason: dict) -> None:
         await self._emit("turn/end", {"turn": turn, "reason": reason})
 
-    async def _consume_response(self, resp: Any, turn: int, step: int, chunk_index: dict) -> None:
-        """streaming_delta → assistant/chunk。"""
-        if getattr(resp, "type", "") != "streaming_delta":
+    async def _consume_response(
+        self, resp: Any, turn: int, step: int, chunk_index: dict[tuple[str, int], int]
+    ) -> None:
+        """把新版文本增量投影成原控制台协议。"""
+        if not isinstance(resp, (TextDelta, ReasoningDelta)) or not resp.text:
             return
-        data = getattr(resp, "data", None)
-        chain = getattr(data, "chain", None)
-        if chain is None:
-            return
-        text = _chain_text(chain)
-        if not text:
-            return
-        channel = "reasoning" if _is_reasoning_chain(chain) else "text"
-        if channel not in chunk_index:
-            chunk_index[channel] = len(chunk_index)
-        index = chunk_index[channel]
+        slot = (resp.message_id, resp.part_index)
+        index = chunk_index.setdefault(slot, len(chunk_index))
         chunk = (
-            c.reasoning_delta_chunk(index, text)
-            if channel == "reasoning"
-            else c.text_delta_chunk(index, text)
+            c.reasoning_delta_chunk(index, resp.text)
+            if isinstance(resp, ReasoningDelta)
+            else c.text_delta_chunk(index, resp.text)
         )
         async with self.log.lock:
             await self._emit("assistant/chunk", {"turn": turn, "step": step, "chunk": chunk})
@@ -1400,17 +1372,39 @@ class DriverRegistry:
             self.publish_frame(session_id, c.frame_session_projection(session_id, key, value, as_of))
 
 
-    def resolve_handoff(self, agent_name: str):
-        from ..maid_dispatcher import _resolve_handoff
+    @property
+    def agent_configs(self):
+        return self.context.agent._runtimes["astrbot"].agent_configs
 
-        fallback = getattr(self.config, "default_agent_name", "") or ""
-        try:
-            return _resolve_handoff(self.context, agent_name, fallback_agent_name=fallback or None)
-        except ValueError as exc:
-            allowed = getattr(self.config, "allowed_agent_names", None)
-            if allowed:
-                raise ValueError(f"{exc}（可用 agents: {', '.join(allowed)}）") from exc
-            raise
+    async def resolve_worker(self, agent_name: str) -> tuple[dict, str]:
+        """按原有名称选择管家，从新版配置目录读取模型和人格。"""
+        entries = {
+            entry.name.strip().casefold(): entry for entry in await self.agent_configs.list()
+            if entry.enabled and entry.runtime == "astrbot"
+        }
+        selected = entries.get(agent_name.strip().casefold())
+        fallback = self.config.default_agent_name.strip()
+        if selected is None and fallback.casefold() in entries:
+            selected = entries[fallback.casefold()]
+            logger.warning("[maid] 未找到管家 %s，使用默认管家 %s", agent_name, selected.name)
+        if selected is None:
+            allowed = ", ".join(self.config.allowed_agent_names)
+            raise ValueError(f"未找到可用的子 agent: {agent_name}（可用 agents: {allowed}）")
+
+        config = selected.config
+        persona = config.get("persona", {})
+        persona_id = persona.get("persona_id")
+        profile = self.context.persona_manager.get_persona_v3_by_id(persona_id) if persona_id else None
+        if persona_id and profile is None:
+            raise ValueError(f"管家的人格不存在: {persona_id}")
+        if profile is None and "tools" not in persona:
+            raise ValueError(f"管家 {selected.name} 没有可验证的工具配置，请在 AstrBot 关联管家人格")
+        return {
+            "provider_id": config.get("model", {}).get("provider_id"),
+            "system_prompt": (profile or {}).get("prompt") or persona.get("system_prompt", MAID_AGENT_PERSONA),
+            "tools": profile.get("tools") if profile else persona.get("tools"),
+            "begin_dialogs": profile.get("_begin_dialogs_processed", []) if profile else [],
+        }, selected.name
 
     def build_child_event(self, umo: str, sender_id: str, *, identity: dict | None = None):
         from .events_shim import MaidAgentEvent
@@ -1424,25 +1418,25 @@ class DriverRegistry:
             message_text="",
         )
 
-    def build_toolset(self, *, handoff, umo: str, agent_name: str):
+    def build_toolset(self, *, selection: list[str] | None, event, umo: str, agent_name: str):
         from ..toolset_adapter import build_child_toolset
 
         return build_child_toolset(
             self.context,
-            handoff=handoff,
+            selection=selection,
+            event=event,
             umo=umo,
             agent_name=agent_name,
             memory_agent_names=getattr(self.config, "memory_agent_names", None),
         )
 
-    def build_system_prompt(self, handoff, umo: str, agent_name: str) -> str:
+    def build_system_prompt(self, system_prompt: str, umo: str, agent_name: str) -> str:
         from ..toolset_adapter import (
             _agent_memory_enabled,
             get_memory_dir,
             load_memory_index_inline,
         )
 
-        system_prompt = getattr(handoff.agent, "instructions", "") or ""
         if _agent_memory_enabled(getattr(self.config, "memory_agent_names", None), agent_name):
             memory_dir = get_memory_dir(umo, agent_name)
             system_prompt = (

@@ -165,10 +165,10 @@ class ChatRuntime:
                 if state["branches"] and branch is None:
                     return self.error(state, "有多份工作记录且尚未选择默认会话。继续某项请指定 task_id；独立新建请设置 force_new=true。")
 
-            await ensure_default_subagent(self.plugin.context, cfg)
+            await ensure_default_subagent(self.registry.agent_configs, cfg)
             agent_name = cfg.default_agent_name
             try:
-                self.registry.resolve_handoff(agent_name)
+                await self.registry.resolve_worker(agent_name)
             except ValueError as exc:
                 return self.error(state, str(exc))
             identity = identity_from_event(event)

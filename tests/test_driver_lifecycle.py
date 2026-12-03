@@ -165,3 +165,158 @@ async def test_task_recovery_preserves_existing_semantics(driver_environment, st
         else:
             assert saved["ended"]["outcome"] == "stopped"
             assert launches == []
+
+
+def test_main_and_worker_keep_separate_tool_lists():
+    """新版原生派发工具和普通工具不能绕过大小姐模式。"""
+    from astrbot.api.agents import FunctionTool, ToolSet
+    from astrbot_plugin_maid_agent.toolset_adapter import (
+        _sanitize_child_toolset,
+        apply_main_tool_policy,
+    )
+
+    tools = [
+        FunctionTool(name=name, description="", parameters={})
+        for name in ("maid_agent", "maid_report", "spawn_agent", "file_probe")
+    ]
+    main = apply_main_tool_policy(
+        ToolSet(list(tools)), hide_native_tools=True, hide_transfer_tools=True
+    )
+    worker = _sanitize_child_toolset(ToolSet(list(tools)))
+
+    assert {tool.name for tool in main.tools} == {"maid_agent"}
+    assert {tool.name for tool in worker.tools} == {"maid_report", "file_probe"}
+
+
+def test_plugin_main_loads_with_installed_astrbot():
+    """运行真实的插件导入，不留已删除模块的依赖。"""
+    from astrbot_plugin_maid_agent.main import MaidAgent
+
+    assert MaidAgent.__name__ == "MaidAgent"
+
+
+@pytest.mark.asyncio
+async def test_default_worker_is_created_once_without_overwriting_existing_config(tmp_path):
+    from astrbot.core.agent.config_store import AgentConfigStore
+    from astrbot.core.db.sqlite import SQLiteDatabase
+    from astrbot_plugin_maid_agent.maid_dispatcher import ensure_default_subagent
+
+    db = SQLiteDatabase(str(tmp_path / "astrbot.db"))
+    await db.initialize()
+    try:
+        store = AgentConfigStore(db)
+        config = MaidModeConfig()
+        assert await ensure_default_subagent(store, config)
+        (worker,) = await store.list()
+        assert worker.name == config.default_agent_name
+        assert worker.config["persona"]["tools"] is None
+        edited = worker.model_copy(update={"enabled": False, "name": "现有管家"})
+        await store.save(edited)
+        assert not await ensure_default_subagent(store, config)
+        assert await store.list() == [edited]
+    finally:
+        await db.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_consumes_running_follow_up_in_the_same_native_turn():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from astrbot.core.platform.astr_message_event import AstrMessageEvent
+    from astrbot.core.provider.entities import LLMResponse
+    from astrbot.core.provider.provider import Provider
+    from astrbot.core.star.context import Context
+    from astrbot_plugin_maid_agent.maid_dispatcher import _build_runner
+
+    entered = asyncio.Event()
+    observed = []
+
+    async def model_reply(**request):
+        observed.append(request["contexts"])
+        if len(observed) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+        return LLMResponse(role="assistant", completion_text="已收到补充")
+
+    provider = MagicMock(spec=Provider)
+    provider.provider_config = {"id": "test"}
+    provider.get_model.return_value = "test"
+    provider.text_chat = AsyncMock(side_effect=model_reply)
+    event = MagicMock(spec=AstrMessageEvent)
+    event.role = "member"
+    runner = await _build_runner(
+        context=MagicMock(spec=Context),
+        event=event,
+        provider=provider,
+        prompt="整理目录",
+        image_urls=[],
+        system_prompt="只处理用户指定的内容。",
+        tools=None,
+        contexts=[],
+        stream=False,
+        tool_call_timeout=10,
+        llm_compress_instruction="",
+        llm_compress_keep_recent_ratio=0.15,
+        llm_compress_provider=None,
+        truncate_turns=1,
+        enforce_max_turns=-1,
+        tool_schema_mode="full",
+        max_context_tokens=1024,
+        session_id="isolated-maid",
+    )
+
+    async def step():
+        async for _ in runner.step():
+            pass
+
+    task = asyncio.create_task(step())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        ticket = runner.follow_up(message_text="照片别动")
+        assert ticket is not None and not ticket.consumed
+        await asyncio.wait_for(task, 3)
+        assert ticket.consumed
+        assert len(observed) == 2 and "照片别动" in repr(observed[-1])
+        assert runner.get_final_llm_resp().completion_text == "已收到补充"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_migrated_worker_without_persona_does_not_gain_all_tools(driver_environment):
+    from unittest.mock import AsyncMock
+
+    from astrbot.api.agents import StoredAgentConfig
+
+    registry = driver_environment.registry
+    record = StoredAgentConfig(
+        runtime="astrbot",
+        config_id="existing",
+        name=registry.config.default_agent_name,
+        config={"model": {"provider_id": "preserved"}, "persona": {"persona_id": ""}},
+    )
+    driver_environment.context.agent = SimpleNamespace(
+        _runtimes={"astrbot": SimpleNamespace(agent_configs=SimpleNamespace(list=AsyncMock(return_value=[record])))}
+    )
+    with pytest.raises(ValueError, match="没有可验证的工具配置"):
+        await registry.resolve_worker(record.name)
+
+
+def test_whitelist_menu_keeps_saved_and_new_native_tool_options():
+    from astrbot.api.agents import FunctionTool
+    from astrbot.core.provider.func_tool_manager import FunctionToolManager
+    from astrbot_plugin_maid_agent.main import MaidAgent
+
+    manager = FunctionToolManager()
+    manager.func_list.append(FunctionTool(name="plugin_example", description="", parameters={}))
+    plugin = object.__new__(MaidAgent)
+    plugin.context = SimpleNamespace(
+        get_llm_tool_manager=lambda: manager,
+        get_config=lambda: {"provider_settings": {"computer_use_runtime": "local"}},
+    )
+    plugin.maid_mode_config = MaidModeConfig(native_tool_whitelist=["already_saved"])
+    plugin.config = SimpleNamespace(schema={"native_tool_whitelist": {}})
+    options = plugin._refresh_tool_whitelist_schema_options()
+    assert {"already_saved", "plugin_example", "astrbot_file_read_tool", "send_message_to_user"} <= set(options)

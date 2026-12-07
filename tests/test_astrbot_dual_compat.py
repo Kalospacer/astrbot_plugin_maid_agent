@@ -5,9 +5,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 from astrbot_plugin_maid_agent import astrbot_compat as compat
@@ -16,6 +20,7 @@ from astrbot_plugin_maid_agent.harness.api import ApiProxy
 from astrbot_plugin_maid_agent.harness.db import Database
 from astrbot_plugin_maid_agent.harness.drivers import DriverRegistry, SessionDriver
 from astrbot_plugin_maid_agent.harness.events_shim import MaidAgentEvent, identity_from_event
+from astrbot_plugin_maid_agent.harness.rpc import RpcError
 from astrbot_plugin_maid_agent.harness.store import SessionStore
 from astrbot_plugin_maid_agent.maid_dispatcher import _build_runner, ensure_default_subagent
 from astrbot_plugin_maid_agent.main import MaidAgent
@@ -30,15 +35,8 @@ from astrbot_plugin_maid_agent.toolset_adapter import (
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
-
-# ---------------------------------------------------------------------------
-# 1. Static import hygiene & real plugin import
-# ---------------------------------------------------------------------------
-
-
-def test_no_direct_removed_astrbot_imports_outside_compat():
-    """6 处 4.30 移除/搬迁的模块导入必须全部集中在 astrbot_compat.py 内。"""
-    forbidden_modules = {
+_FORBIDDEN_LEGACY_MODULES = frozenset(
+    {
         "astrbot.core.astr_agent_tool_exec",
         "astrbot.core.utils.history_saver",
         "astrbot.core.astr_main_agent",
@@ -47,19 +45,100 @@ def test_no_direct_removed_astrbot_imports_outside_compat():
         "astrbot.core.tools.computer_tools",
         "astrbot.core.tools",
     }
+)
+_EXCLUDED_SCAN_DIRS = frozenset(
+    {
+        "webui",
+        "tests",
+        "venv",
+        "env",
+        "node_modules",
+        "__pycache__",
+        "build",
+        "dist",
+        "site-packages",
+    }
+)
+
+
+def _find_forbidden_imports(source: str, label: str) -> list[str]:
+    tree = ast.parse(source, filename=label)
     violations: list[str] = []
-    for path in sorted(PLUGIN_ROOT.rglob("*.py")):
-        if "webui" in path.parts or "tests" in path.parts or path.name == "astrbot_compat.py":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in forbidden_modules:
-                violations.append(f"{path.relative_to(PLUGIN_ROOT)}:{node.lineno} from {node.module}")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in forbidden_modules:
-                        violations.append(f"{path.relative_to(PLUGIN_ROOT)}:{node.lineno} import {alias.name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module in _FORBIDDEN_LEGACY_MODULES or any(
+                node.module.startswith(f"{mod}.") for mod in _FORBIDDEN_LEGACY_MODULES
+            ):
+                violations.append(f"{label}:{node.lineno} from {node.module}")
+            for alias in node.names:
+                qualified = f"{node.module}.{alias.name}"
+                if qualified in _FORBIDDEN_LEGACY_MODULES or any(
+                    qualified.startswith(f"{mod}.") for mod in _FORBIDDEN_LEGACY_MODULES
+                ):
+                    violations.append(f"{label}:{node.lineno} from {node.module} import {alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_LEGACY_MODULES or any(
+                    alias.name.startswith(f"{mod}.") for mod in _FORBIDDEN_LEGACY_MODULES
+                ):
+                    violations.append(f"{label}:{node.lineno} import {alias.name}")
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# 1. Static import hygiene & real plugin import
+# ---------------------------------------------------------------------------
+
+
+def test_no_direct_removed_astrbot_imports_outside_compat():
+    """6 处 4.30 移除/搬迁的模块导入必须全部集中在 astrbot_compat.py 内。"""
+    violations: list[str] = []
+    scanned = 0
+    for root, dirnames, filenames in os.walk(PLUGIN_ROOT):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _EXCLUDED_SCAN_DIRS and not d.startswith(".")
+        )
+        for filename in sorted(filenames):
+            if not filename.endswith(".py") or filename == "astrbot_compat.py":
+                continue
+            path = Path(root) / filename
+            scanned += 1
+            rel = str(path.relative_to(PLUGIN_ROOT))
+            violations.extend(_find_forbidden_imports(path.read_text(encoding="utf-8"), rel))
+    assert scanned >= 5
     assert violations == []
+    # Also verify parent-package re-export imports are caught by the AST checker.
+    assert _find_forbidden_imports("from astrbot.core import astr_main_agent\n", "synthetic.py")
+    assert _find_forbidden_imports("from astrbot.core.tools import computer_tools\n", "synthetic.py")
+
+
+def test_compat_import_helpers_propagate_broken_transitive_dependencies(monkeypatch):
+    """Present candidate modules with broken transitive imports must propagate, not return None."""
+    present_mod = types.ModuleType("fake_present_mod")
+    present_mod.present_attr = "ok"
+    monkeypatch.setitem(sys.modules, "fake_present_mod", present_mod)
+
+    real_import = compat.importlib.import_module
+
+    def _fake_import(name: str, package=None):
+        if name == "fake_missing_pkg.sub":
+            raise ModuleNotFoundError("No module named 'fake_missing_pkg'", name="fake_missing_pkg")
+        if name == "fake_broken_mod":
+            raise ModuleNotFoundError("No module named 'missing_transitive_dep'", name="missing_transitive_dep")
+        return real_import(name, package)
+
+    monkeypatch.setattr(compat.importlib, "import_module", _fake_import)
+
+    # Missing parent package falls through to the next candidate.
+    assert compat._import_attr((("fake_missing_pkg.sub", "X"), ("fake_present_mod", "present_attr"))) == "ok"
+    # Missing export on a present module falls through to the next candidate.
+    assert compat._import_attr((("fake_present_mod", "absent_attr"), ("fake_present_mod", "present_attr"))) == "ok"
+    assert compat._import_attr((("fake_present_mod", "absent_attr"),), required=False) is None
+    # Transitive dependency failure inside a present module must NOT be swallowed.
+    with pytest.raises(ModuleNotFoundError, match="missing_transitive_dep"):
+        compat._import_attr((("fake_broken_mod", "filter_tools"),), required=False)
+    with pytest.raises(ModuleNotFoundError, match="missing_transitive_dep"):
+        compat._import_module(("fake_broken_mod",), required=False)
 
 
 def test_plugin_main_and_compat_symbols_load_cleanly():
@@ -207,11 +286,11 @@ async def test_ensure_default_worker_v430_store_idempotent(monkeypatch):
         compat,
         "_build_stored_agent_config",
         lambda name, persona: _FakeStoredConfig(
-            config_id=f"id-{name}",
+            config_id=str(uuid5(NAMESPACE_URL, f"astrbot:maid-default-worker:{name}")),
             name=name,
             runtime="astrbot",
             enabled=True,
-            config={"persona": {"system_prompt": persona, "tools": None}},
+            config={"persona": {"system_prompt": persona, "tools": []}},
         ),
     )
     store = _FakeAgentConfigStore()
@@ -221,7 +300,7 @@ async def test_ensure_default_worker_v430_store_idempotent(monkeypatch):
     assert await ensure_default_subagent(ctx, cfg) is True
     assert len(store.items) == 1
     assert store.items[0].name == cfg.default_agent_name
-    assert store.items[0].config["persona"]["tools"] is None
+    assert store.items[0].config["persona"]["tools"] == []
 
     # Disabled existing entry must NOT be overwritten
     store.items[0].enabled = False
@@ -234,12 +313,14 @@ async def test_ensure_default_worker_v430_store_idempotent(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ensure_default_worker_v430_real_sqlite_store_when_available(tmp_path):
-    """在真实 AstrBot 4.30 环境下验证真实 SQLite AgentConfigStore 读写。"""
+    """在真实 AstrBot 4.30 环境下验证真实 SQLite AgentConfigStore 读写与最小权限默认工具集。"""
     try:
         from astrbot.core.agent.config_store import AgentConfigStore
-        from astrbot.core.db.sqlite import SQLiteDatabase
-    except ImportError:
-        pytest.skip("当前环境为 AstrBot <=4.29，无 AgentConfigStore")
+    except ModuleNotFoundError as exc:
+        if compat._is_missing_module_error(exc, "astrbot.core.agent.config_store"):
+            pytest.skip("当前环境为 AstrBot <=4.29，无 AgentConfigStore")
+        raise
+    from astrbot.core.db.sqlite import SQLiteDatabase
 
     db = SQLiteDatabase(str(tmp_path / "astrbot.db"))
     await db.initialize()
@@ -249,7 +330,7 @@ async def test_ensure_default_worker_v430_real_sqlite_store_when_available(tmp_p
         assert await ensure_default_subagent(store, cfg) is True
         (worker,) = await store.list()
         assert worker.name == cfg.default_agent_name
-        assert worker.config["persona"]["tools"] is None
+        assert worker.config["persona"]["tools"] == []
 
         edited = worker.model_copy(update={"enabled": False, "name": "现有管家"})
         await store.save(edited)
@@ -260,17 +341,30 @@ async def test_ensure_default_worker_v430_real_sqlite_store_when_available(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_ensure_default_worker_v429_orchestrator_idempotent():
+async def test_ensure_default_worker_v429_orchestrator_idempotent_rollback_and_concurrency():
     saved_calls = []
 
     class _FakeCfg(dict):
         def save_config(self):
-            saved_calls.append(dict(self))
+            saved_calls.append(json.loads(json.dumps(dict(self))))
 
     raw_cfg = _FakeCfg({"subagent_orchestrator": {"agents": []}})
+    fail_once = {"remaining": 1}
+
+    async def _reload(orch_cfg):
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise RuntimeError("transient reload error")
+        orchestrator.handoffs = [
+            SimpleNamespace(
+                provider_id=None,
+                agent=SimpleNamespace(name=orch_cfg["agents"][0]["name"], instructions="p", tools=[]),
+            )
+        ]
+
     orchestrator = SimpleNamespace(
         handoffs=[],
-        reload_from_config=AsyncMock(),
+        reload_from_config=AsyncMock(side_effect=_reload),
     )
     ctx = SimpleNamespace(
         subagent_orchestrator=orchestrator,
@@ -278,29 +372,72 @@ async def test_ensure_default_worker_v429_orchestrator_idempotent():
     )
     cfg = MaidModeConfig(default_agent_name="butler")
 
+    # First call fails reload -> rolls back saved default entry so next dispatch recovers.
+    assert await ensure_default_subagent(ctx, cfg) is False
+    assert raw_cfg["subagent_orchestrator"]["agents"] == []
+    assert orchestrator.handoffs == []
+
+    # Subsequent dispatch retries and succeeds with least-privilege tools=[].
     assert await ensure_default_subagent(ctx, cfg) is True
     assert len(raw_cfg["subagent_orchestrator"]["agents"]) == 1
     assert raw_cfg["subagent_orchestrator"]["agents"][0]["name"] == "butler"
-    assert len(saved_calls) == 1
-    orchestrator.reload_from_config.assert_awaited_once()
+    assert raw_cfg["subagent_orchestrator"]["agents"][0]["tools"] == []
+    assert len(orchestrator.handoffs) == 1
 
-    # Second call is idempotent
+    # Second call after success is idempotent.
+    saves_before = len(saved_calls)
     assert await ensure_default_subagent(ctx, cfg) is False
-    assert len(saved_calls) == 1
+    assert len(saved_calls) == saves_before
+
+    # Pre-existing (even disabled/unloaded) worker is never overwritten or reloaded.
+    admin_cfg = _FakeCfg({"subagent_orchestrator": {"agents": [{"name": "admin_worker", "enabled": False}]}})
+    admin_orch = SimpleNamespace(handoffs=[], reload_from_config=AsyncMock())
+    admin_ctx = SimpleNamespace(subagent_orchestrator=admin_orch, get_config=lambda: admin_cfg)
+    assert await ensure_default_subagent(admin_ctx, cfg) is False
+    assert admin_cfg["subagent_orchestrator"]["agents"] == [{"name": "admin_worker", "enabled": False}]
+    admin_orch.reload_from_config.assert_not_awaited()
+
+    # Concurrent calls serialize and do not clobber each other.
+    conc_cfg = _FakeCfg({"subagent_orchestrator": {"agents": []}})
+    reload_gate = asyncio.Event()
+    reload_started = asyncio.Event()
+
+    async def _slow_reload(_orch_cfg):
+        reload_started.set()
+        await reload_gate.wait()
+
+    conc_orch = SimpleNamespace(handoffs=[], reload_from_config=AsyncMock(side_effect=_slow_reload))
+    conc_ctx = SimpleNamespace(subagent_orchestrator=conc_orch, get_config=lambda: conc_cfg)
+    t1 = asyncio.create_task(ensure_default_subagent(conc_ctx, cfg))
+    await reload_started.wait()
+    t2 = asyncio.create_task(ensure_default_subagent(conc_ctx, cfg))
+    await asyncio.sleep(0)
+    reload_gate.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert (r1, r2) == (True, False)
+    conc_orch.reload_from_config.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_resolve_worker_v430_persona_fallback_and_migrated_guard():
+async def test_resolve_worker_v430_persona_dashboard_migrated_and_ambiguity():
     linked = _FakeStoredConfig(
-        config_id="c1",
+        config_id=str(uuid4()),
         name="Butler",
         config={
             "model": {"provider_id": "p-butler"},
             "persona": {"persona_id": "butler_p"},
         },
     )
+    dashboard_no_persona = _FakeStoredConfig(
+        config_id=str(uuid4()),
+        name="dashboard_worker",
+        config={
+            "model": {"provider_id": "p-dash"},
+            "persona": {"persona_id": ""},
+        },
+    )
     migrated = _FakeStoredConfig(
-        config_id="c2",
+        config_id=str(uuid5(NAMESPACE_URL, "astrbot:agent-config:migrated_maid")),
         name="migrated_maid",
         config={
             "model": {"provider_id": "preserved"},
@@ -308,11 +445,33 @@ async def test_resolve_worker_v430_persona_fallback_and_migrated_guard():
         },
     )
     missing_persona = _FakeStoredConfig(
-        config_id="c3",
+        config_id=str(uuid4()),
         name="broken_maid",
         config={"persona": {"persona_id": "ghost_persona"}},
     )
-    store = _FakeAgentConfigStore([linked, migrated, missing_persona])
+    upper_research = _FakeStoredConfig(
+        config_id=str(uuid4()),
+        name="Research",
+        config={"model": {"provider_id": "p-upper"}, "persona": {"system_prompt": "Upper", "tools": ["tool_u"]}},
+    )
+    lower_research = _FakeStoredConfig(
+        config_id=str(uuid4()),
+        name="research",
+        config={"model": {"provider_id": "p-lower"}, "persona": {"system_prompt": "Lower", "tools": ["tool_l"]}},
+    )
+    dup_a = _FakeStoredConfig(
+        config_id=str(uuid4()),
+        name="dup_maid",
+        config={"persona": {"system_prompt": "A", "tools": []}},
+    )
+    dup_b = _FakeStoredConfig(
+        config_id=str(uuid4()),
+        name="dup_maid",
+        config={"persona": {"system_prompt": "B", "tools": []}},
+    )
+    store = _FakeAgentConfigStore(
+        [linked, dashboard_no_persona, migrated, missing_persona, upper_research, lower_research, dup_a, dup_b]
+    )
     ctx = _v430_context(
         store,
         personas={
@@ -330,6 +489,25 @@ async def test_resolve_worker_v430_persona_fallback_and_migrated_guard():
     assert spec.system_prompt == "你是资深管家"
     assert spec.tools == ["tool_a"]
     assert spec.begin_dialogs == [{"role": "user", "content": "hi"}]
+
+    # Native 4.30 Dashboard worker without persona override runs with least-privilege tools=[] (never None)
+    dash_spec, dash_name = await compat.resolve_worker(ctx, "dashboard_worker", default_persona=MAID_AGENT_PERSONA)
+    assert dash_name == "dashboard_worker"
+    assert dash_spec.provider_id == "p-dash"
+    assert dash_spec.tools == []
+    assert dash_spec.system_prompt == MAID_AGENT_PERSONA
+
+    # Case-distinct workers each resolve to their own exact configuration
+    up_spec, up_name = await compat.resolve_worker(ctx, "Research")
+    low_spec, low_name = await compat.resolve_worker(ctx, "research")
+    assert (up_name, up_spec.provider_id, up_spec.tools) == ("Research", "p-upper", ["tool_u"])
+    assert (low_name, low_spec.provider_id, low_spec.tools) == ("research", "p-lower", ["tool_l"])
+
+    # Ambiguous case-insensitive query and exact duplicate names fail cleanly instead of picking silently
+    with pytest.raises(ValueError, match="歧义"):
+        await compat.resolve_worker(ctx, "RESEARCH")
+    with pytest.raises(ValueError, match="同名"):
+        await compat.resolve_worker(ctx, "dup_maid")
 
     # Fallback to default
     spec_fb, name_fb = await compat.resolve_worker(ctx, "unknown", fallback_agent_name="butler")
@@ -400,6 +578,36 @@ async def test_resolve_worker_v429_handoff_and_api_presets(tmp_path):
         log = store.create_session(meta={"umo": "u:1", "agentName": "butler"})
         models = await api_430.session_models({"sessionId": log.session_id})
         assert models["current"]["provider"] == "p-430"
+
+        # preset_select rechecks turn/start after awaiting store.list() so concurrent
+        # session_prompt cannot be overwritten once a turn has begun.
+        list_entered = asyncio.Event()
+        release_list = asyncio.Event()
+
+        async def _slow_list():
+            list_entered.set()
+            await release_list.wait()
+            return [
+                _FakeStoredConfig(config_id="c1", name="butler", config={"persona": {"tools": []}}),
+                _FakeStoredConfig(config_id="c2", name="research", config={"persona": {"tools": []}}),
+            ]
+
+        cfg_store.list = _slow_list
+        registry_430.config = MaidModeConfig(allowed_agent_names=["butler", "research"])
+        driver = registry_430.attach(log.session_id)
+        driver.agent_name = "butler"
+
+        select_task = asyncio.create_task(
+            api_430.preset_select({"sessionId": log.session_id, "agentPreset": "research"})
+        )
+        await list_entered.wait()
+        log.append("turn/start", {"turn": 1})
+        release_list.set()
+        with pytest.raises(RpcError) as exc_info:
+            await select_task
+        assert exc_info.value.code == "agent-preset-locked"
+        assert log.load_meta()["agentName"] == "butler"
+        assert driver.agent_name == "butler"
     finally:
         db.close()
 
@@ -526,6 +734,86 @@ def test_build_child_toolset_proactive_send_tool_and_memory_file_tools():
     local_tools = _get_runtime_computer_tools("local", mgr, {})
     assert "astrbot_file_read_tool" in local_tools
 
+    # When computer_use_runtime is omitted, build_child_toolset defaults to "none"
+    # (matching _collect_available_tool_names) so local shell/file tools are never silently attached.
+    ctx_unset_rt = SimpleNamespace(
+        get_llm_tool_manager=lambda: mgr,
+        get_config=lambda umo=None: {"provider_settings": {}},
+    )
+    ts_unset = build_child_toolset(
+        ctx_unset_rt, selection=None, event=non_proactive_event, umo="u:1", agent_name="butler", memory_agent_names=None
+    )
+    assert "astrbot_file_read_tool" not in {t.name for t in ts_unset.tools}
+
+
+def test_resolve_selected_tools_excludes_session_filtered_direct_function_tool(monkeypatch):
+    """Direct FunctionTool selections from session-excluded plugins must not reach workers."""
+    allowed_tool = compat.FunctionTool(name="allowed_tool", description="", parameters={})
+    excluded_tool = compat.FunctionTool(name="excluded_tool", description="", parameters={})
+    candidates = [allowed_tool]
+
+    # 1. Active AstrBot 4.30 resolve_tools path
+    selected_430 = compat.resolve_selected_tools([allowed_tool, excluded_tool], candidates)
+    assert [t.name for t in selected_430] == ["allowed_tool"]
+
+    # 2. Legacy 4.29 fallback path (resolve_tools absent)
+    real_import_attr = compat._import_attr
+
+    def _no_resolve_tools(cands, *, required=True):
+        if any(attr == "resolve_tools" for _, attr in cands):
+            return None
+        return real_import_attr(cands, required=required)
+
+    monkeypatch.setattr(compat, "_import_attr", _no_resolve_tools)
+    fake_mgr = SimpleNamespace(get_func=lambda name: excluded_tool if name == "excluded_tool" else None)
+    selected_429 = compat.resolve_selected_tools(
+        [allowed_tool, excluded_tool, "excluded_tool"], candidates, tool_mgr=fake_mgr
+    )
+    assert [t.name for t in selected_429] == ["allowed_tool"]
+
+
+def test_build_child_toolset_source_qualified_selection_preserves_duplicate_names():
+    """Two active registrations sharing a model name resolve the selected source_id registration."""
+    try:
+        from astrbot.core.resource_settings import ResourceRef
+    except ModuleNotFoundError as exc:
+        if compat._is_missing_module_error(exc, "astrbot.core.resource_settings"):
+            pytest.skip("AstrBot <=4.29 无 source-qualified ResourceRef")
+        raise
+
+    first_tool = compat.FunctionTool(name="shared_search", description="from alpha", parameters={})
+    second_tool = compat.FunctionTool(name="shared_search", description="from beta", parameters={})
+    first_tool.resource_ref = ResourceRef("tool", "plugin", "plugin_alpha", "shared_search")
+    second_tool.resource_ref = ResourceRef("tool", "plugin", "plugin_beta", "shared_search")
+    report_tool = compat.FunctionTool(name="maid_report", description="", parameters={})
+
+    class _DupToolMgr:
+        def __init__(self, funcs):
+            self.func_list = list(funcs)
+
+        def get_full_tool_set(self):
+            return compat.ToolSet(list(self.func_list))
+
+        def get_func(self, name):
+            return next((t for t in self.func_list if t.name == name), None)
+
+    mgr = _DupToolMgr([first_tool, second_tool, report_tool])
+    ctx = SimpleNamespace(
+        get_llm_tool_manager=lambda: mgr,
+        get_config=lambda umo=None: {"provider_settings": {"computer_use_runtime": "none"}},
+    )
+    event = SimpleNamespace(
+        plugins_name=None,
+        platform_meta=SimpleNamespace(support_proactive_message=False),
+    )
+    selection = [{"kind": "tool", "source": "plugin", "source_id": "plugin_alpha", "items": ["shared_search"]}]
+    child_ts = build_child_toolset(
+        ctx, selection=selection, event=event, umo="u:1", agent_name="butler", memory_agent_names=None
+    )
+    picked = child_ts.get_tool("shared_search")
+    assert picked is first_tool
+    assert picked.description == "from alpha"
+
 
 def test_whitelist_menu_keeps_saved_registered_and_native_tools():
     class _DualMgr:
@@ -561,6 +849,17 @@ def test_whitelist_menu_keeps_saved_registered_and_native_tools():
         assert "maid_deliver_file" not in options
         if not is_v430:
             assert "legacy_builtin_tool" in options
+
+    # Unset computer_use_runtime defaults identically to "none" in both collector and builder.
+    plugin_default = object.__new__(MaidAgent)
+    plugin_default.context = SimpleNamespace(
+        get_llm_tool_manager=lambda: SimpleNamespace(func_list=[]),
+        get_config=lambda: {"provider_settings": {}},
+    )
+    plugin_default.maid_mode_config = MaidModeConfig()
+    plugin_default.config = SimpleNamespace(schema={"native_tool_whitelist": {}})
+    default_options = plugin_default._collect_available_tool_names()
+    assert "astrbot_file_read_tool" not in default_options
 
 
 # ---------------------------------------------------------------------------
@@ -825,6 +1124,36 @@ def _make_relay_plugin(tmp_path, context, *, active_epochs: set[int] | None = No
     return plugin, db
 
 
+def test_relay_api_resolvers_match_current_host_runtime():
+    """Invoke the real compatibility relay resolver without mocking against the live AstrBot host."""
+    try:
+        from astrbot.core.agent.config_store import AgentConfigStore  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if not compat._is_missing_module_error(exc, "astrbot.core.agent.config_store"):
+            raise
+        legacy = compat.resolve_legacy_relay_api()
+        expected_keys = {
+            "MainAgentBuildConfig",
+            "build_main_agent",
+            "CronMessageEvent",
+            "persist_agent_history",
+            "SendMessageToUserTool",
+            "MessageSession",
+            "ProviderRequest",
+            "active_event_registry",
+            "session_lock_manager",
+        }
+        assert set(legacy.keys()) == expected_keys
+        assert all(legacy[k] is not None for k in expected_keys)
+    else:
+        plain_input, turn_status, chain_from_content = compat.resolve_agent_turn_api()
+        assert plain_input(text="ping") is not None
+        assert hasattr(turn_status, "COMPLETED")
+        assert hasattr(turn_status, "FAILED")
+        assert hasattr(turn_status, "CANCELLED")
+        assert callable(chain_from_content)
+
+
 @pytest.mark.asyncio
 async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_path, monkeypatch):
     class _Status:
@@ -840,7 +1169,8 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
     task = {"taskId": "t1", "umo": "qq:FriendMessage:1", "conversationId": "cid-1", "epoch": 1, "description": "查资料"}
     report = {"state": "ready", "summary": "已查完"}
 
-    # (a) Tool output takes precedence over reply output; unrelated UMO filtered out
+    # (a) Tool output takes precedence over reply output; unrelated UMO filtered out;
+    #     run_turn receives the exact task UMO, conversation ID, and send_to_user=False.
     sent: list = []
 
     class _FakeRunSuccess:
@@ -860,6 +1190,11 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
     plugin, db = _make_relay_plugin(tmp_path, ctx)
     try:
         assert await plugin._relay_report(task, report, "result", "key-1") is True
+        ctx.agent.run_turn.assert_awaited_once()
+        run_turn_kwargs = ctx.agent.run_turn.await_args.kwargs
+        assert run_turn_kwargs["umo"] == task["umo"]
+        assert run_turn_kwargs["conversation_id"] == task["conversationId"]
+        assert run_turn_kwargs["send_to_user"] is False
         assert sent == [("qq:FriendMessage:1", "CHAIN:tool-media")]
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-1",)).fetchone() is not None
 
@@ -889,16 +1224,42 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         ctx.agent.run_turn = AsyncMock(return_value=_FakeRunCancelled())
         assert await plugin._relay_report(task, report, "result", "key-cancel") is False
 
-        # (d) Epoch invalidated mid-delivery stops sending remaining outputs
-        active_epochs = {1}
-        plugin.registry = SimpleNamespace(epoch_active=lambda umo, ep: ep in active_epochs)
-        sent_mid: list = []
+        # (d) COMPLETED run with zero deliverable outputs for task UMO must NOT record receipt
+        class _FakeRunEmptyOutputs:
+            async def events(self):
+                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="other:FriendMessage:9", source="reply", content="wrong-umo"))
 
-        async def _send_and_invalidate(umo, chain):
-            sent_mid.append(chain)
-            active_epochs.clear()  # Simulate /new or /reset during first send
-            return True
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
 
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunEmptyOutputs())
+        with pytest.raises(RuntimeError, match="未产生可投递"):
+            await plugin._relay_report(task, report, "result", "key-empty")
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-empty",)).fetchone() is None
+
+        # (e) Stalled run.events() times out, cancels run, and raises TimeoutError for retry
+        cancelled_stalled = {"called": False}
+
+        class _FakeRunStalled:
+            async def events(self):
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+            async def cancel(self):
+                cancelled_stalled["called"] = True
+
+        plugin._relay_turn_timeout_s = 0.05
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunStalled())
+        with pytest.raises(TimeoutError, match="超时"):
+            await plugin._relay_report(task, report, "result", "key-timeout")
+        assert cancelled_stalled["called"] is True
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-timeout",)).fetchone() is None
+        plugin._relay_turn_timeout_s = 180.0
+
+        # (f) Partial send failure: retry resumes without resending accepted outputs (cached AND rerun)
         class _FakeRunTwoOutputs:
             async def events(self):
                 yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-1"))
@@ -907,11 +1268,89 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
             async def result(self):
                 return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
 
+        sent_partial: list = []
+        fail_second = {"should_fail": True}
+
+        async def _flaky_send(umo, chain):
+            if chain == "CHAIN:msg-2" and fail_second["should_fail"]:
+                fail_second["should_fail"] = False
+                return False
+            sent_partial.append(chain)
+            return True
+
+        ctx.agent.run_turn = AsyncMock(side_effect=lambda **kw: _FakeRunTwoOutputs())
+        ctx.send_message = AsyncMock(side_effect=_flaky_send)
+        with pytest.raises(RuntimeError, match="未投递"):
+            await plugin._relay_report(task, report, "result", "key-partial-cached")
+        assert sent_partial == ["CHAIN:msg-1"]
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-cached",)).fetchone() is None
+
+        # Same-process retry reuses cached outputs and skips msg-1 without rerunning run_turn
+        assert await plugin._relay_report(task, report, "result", "key-partial-cached") is True
+        assert sent_partial == ["CHAIN:msg-1", "CHAIN:msg-2"]
+        assert ctx.agent.run_turn.await_count == 1
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-cached",)).fetchone() is not None
+
+        # Simulated process restart (cache cleared) reruns turn and STILL skips already-accepted msg-1
+        sent_rerun: list = []
+        fail_rerun = {"should_fail": True}
+
+        async def _flaky_send_rerun(umo, chain):
+            if chain == "CHAIN:msg-2" and fail_rerun["should_fail"]:
+                fail_rerun["should_fail"] = False
+                return False
+            sent_rerun.append(chain)
+            return True
+
+        ctx.agent.run_turn = AsyncMock(side_effect=lambda **kw: _FakeRunTwoOutputs())
+        ctx.send_message = AsyncMock(side_effect=_flaky_send_rerun)
+        with pytest.raises(RuntimeError, match="未投递"):
+            await plugin._relay_report(task, report, "result", "key-partial-rerun")
+        assert sent_rerun == ["CHAIN:msg-1"]
+        plugin._pending_relay_cache().clear()  # Simulate process restart losing memory cache
+        assert await plugin._relay_report(task, report, "result", "key-partial-rerun") is True
+        assert sent_rerun == ["CHAIN:msg-1", "CHAIN:msg-2"]
+        assert ctx.agent.run_turn.await_count == 2
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-rerun",)).fetchone() is not None
+
+        # (g) Reset invalidating epoch during conversation lookup (same cid) or mid-delivery blocks send
+        active_epochs = {1}
+        chat_lock = asyncio.Lock()
+        plugin.registry = SimpleNamespace(
+            epoch_active=lambda umo, ep: ep in active_epochs,
+            chats=SimpleNamespace(lock=lambda umo: chat_lock),
+        )
+        sent_mid: list = []
+
+        async def _send_and_invalidate(umo, chain):
+            sent_mid.append(chain)
+            active_epochs.clear()  # Simulate /new or /reset during first send
+            return True
+
         ctx.agent.run_turn = AsyncMock(return_value=_FakeRunTwoOutputs())
         ctx.send_message = AsyncMock(side_effect=_send_and_invalidate)
         assert await plugin._relay_report(task, report, "result", "key-mid") is True
         assert sent_mid == ["CHAIN:msg-1"]
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-mid",)).fetchone() is not None
+
+        # Reset happens while get_curr_conversation_id awaits (cid preserved, epoch invalidated)
+        active_epochs.add(1)
+        sent_after_reset: list = []
+        lookup_calls = {"count": 0}
+
+        async def _cid_with_reset_during_delivery(_umo):
+            lookup_calls["count"] += 1
+            if lookup_calls["count"] == 3:
+                # 1=pre-turn check, 2=post-turn check, 3=delivery-path check
+                active_epochs.clear()
+            return "cid-1"
+
+        ctx.conversation_manager.get_curr_conversation_id = AsyncMock(side_effect=_cid_with_reset_during_delivery)
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunTwoOutputs())
+        ctx.send_message = AsyncMock(side_effect=lambda umo, chain: sent_after_reset.append(chain) or True)
+        assert await plugin._relay_report(task, report, "result", "key-reset-race") is False
+        assert sent_after_reset == []
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-reset-race",)).fetchone() is not None
     finally:
         db.close()
 

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import time
-from dataclasses import asdict
+from contextlib import asynccontextmanager
+from dataclasses import asdict, is_dataclass
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,7 @@ from astrbot.api.star import Star, StarTools
 from .astrbot_compat import (
     ToolSet,
     get_builtin_tool,
+    get_computer_use_runtime,
     get_maid_notification,
     get_send_message_tool,
     has_agent_turn_service,
@@ -83,6 +87,47 @@ from .toolset_adapter import _get_runtime_computer_tools, apply_main_tool_policy
 
 __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
+RELAY_TURN_TIMEOUT_S = 180.0
+
+
+def _escape_sql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _canonical_relay_content(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return _canonical_relay_content(model_dump(mode="json"))
+        except TypeError:
+            return _canonical_relay_content(model_dump())
+    if is_dataclass(value) and not isinstance(value, type):
+        return _canonical_relay_content(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _canonical_relay_content(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_relay_content(item) for item in value]
+    attrs = getattr(value, "__dict__", None)
+    if isinstance(attrs, dict) and attrs:
+        return _canonical_relay_content(attrs)
+    return repr(value)
+
+
+def _relay_output_fingerprint(item: Any) -> str:
+    payload = {
+        "source": str(getattr(item, "source", "") or ""),
+        "content": _canonical_relay_content(getattr(item, "content", None)),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def _relay_output_receipt_ids(key: str, index: int, fingerprint: str, occurrence: int) -> tuple[str, str]:
+    return f"{key}:idx:{index}", f"{key}:sha:{fingerprint}:{occurrence}"
 
 _SETTINGS_SCHEMA_CACHE: dict | None = None
 
@@ -594,7 +639,7 @@ class MaidAgent(Star):
             settings = cfg.get("provider_settings", {}) if isinstance(cfg, dict) else {}
             if not isinstance(settings, dict):
                 settings = {}
-            runtime = str(settings.get("computer_use_runtime", "none") or "none")
+            runtime = get_computer_use_runtime(settings)
             names.update(_get_runtime_computer_tools(runtime, tool_mgr, settings).keys())
 
             send_tool = get_send_message_tool(tool_mgr=tool_mgr)
@@ -657,11 +702,12 @@ class MaidAgent(Star):
         """
         note = get_maid_notification(_event)
         if note is not None:
+            curr_cid = await self.context.conversation_manager.get_curr_conversation_id(
+                _event.unified_msg_origin
+            )
             if (
-                not self.registry.epoch_active(_event.unified_msg_origin, note["epoch"])
-                or await self.context.conversation_manager.get_curr_conversation_id(
-                    _event.unified_msg_origin
-                ) != note["conversation_id"]
+                curr_cid != note["conversation_id"]
+                or not self.registry.epoch_active(_event.unified_msg_origin, note["epoch"])
             ):
                 _event.stop_event()
                 return
@@ -817,78 +863,138 @@ class MaidAgent(Star):
             return await self._relay_report_v430(task, report, kind, key)
         return await self._relay_report_v429(task, report, kind, key)
 
+    def _pending_relay_cache(self) -> dict[str, list[Any]]:
+        cache = getattr(self, "_relay_pending_outputs", None)
+        if cache is None:
+            cache = {}
+            self._relay_pending_outputs = cache
+        return cache
+
+    @asynccontextmanager
+    async def _chat_delivery_lock(self, umo: str):
+        chats = getattr(self.registry, "chats", None)
+        lock_fn = getattr(chats, "lock", None)
+        lock = lock_fn(umo) if callable(lock_fn) else None
+        if lock is not None and hasattr(lock, "__aenter__"):
+            async with lock:
+                yield
+        else:
+            yield
+
+    def _has_receipt(self, receipt_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (receipt_id,)).fetchone() is not None
+
+    def _record_output_receipt(self, idx_receipt: str, sha_receipt: str) -> None:
+        now = c.now_ms()
+        with self.db.transaction():
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (idx_receipt, now))
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (sha_receipt, now))
+
     async def _relay_report_v430(self, task: dict, report: dict, kind: str, key: str) -> bool:
         """AstrBot 4.30+ 路径：通过 ``context.agent.run_turn`` 唤醒原主会话并逐条守卫投递。"""
         PlainInput, TurnStatus, chain_from_content = resolve_agent_turn_api()
         umo, cid = task["umo"], task["conversationId"]
         manager = self.context.conversation_manager
-        if (
-            not self.registry.epoch_active(umo, task["epoch"])
-            or await manager.get_curr_conversation_id(umo) != cid
-        ):
+
+        async def _is_stale() -> bool:
+            curr_cid = await manager.get_curr_conversation_id(umo)
+            return curr_cid != cid or not self.registry.epoch_active(umo, task["epoch"])
+
+        if await _is_stale():
             self._record_receipt(key)
             return False
 
-        instruction = (
-            "请用自己的口吻把管家的问题转达给用户。"
-            if kind == "question"
-            else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
-        )
-        run = await self.context.agent.run_turn(
-            umo=umo,
-            conversation_id=cid,
-            input_message=[PlainInput(text="Output your last task result below.")],
-            metadata={
-                "maid_notification": {
-                    "epoch": task["epoch"],
-                    "conversation_id": cid,
-                    "summary": self._relay_notice(task, report, kind),
-                    "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
-                }
-            },
-            send_to_user=False,
-        )
-        outputs = []
-        try:
-            async for event in run.events():
-                if event.type == "output.ready":
-                    outputs.append(event.payload)
-            result = await run.result()
-        except asyncio.CancelledError:
-            await run.cancel()
-            raise
-
-        if result.status == TurnStatus.FAILED:
-            err_info = getattr(result, "error", None)
-            err_msg = (
-                getattr(err_info, "message", None)
-                or str(err_info or getattr(result, "reason", "") or "unknown error")
+        pending_cache = self._pending_relay_cache()
+        deliver = pending_cache.get(key)
+        if deliver is None:
+            instruction = (
+                "请用自己的口吻把管家的问题转达给用户。"
+                if kind == "question"
+                else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
             )
-            raise RuntimeError(f"管家转述主会话执行失败: {err_msg}")
-        if result.status != TurnStatus.COMPLETED:
-            return False
+            run = await self.context.agent.run_turn(
+                umo=umo,
+                conversation_id=cid,
+                input_message=[PlainInput(text="Output your last task result below.")],
+                metadata={
+                    "maid_notification": {
+                        "epoch": task["epoch"],
+                        "conversation_id": cid,
+                        "summary": self._relay_notice(task, report, kind),
+                        "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
+                    }
+                },
+                send_to_user=False,
+            )
+            outputs: list[Any] = []
 
-        if (
-            not self.registry.epoch_active(umo, task["epoch"])
-            or await manager.get_curr_conversation_id(umo) != cid
-        ):
-            self._record_receipt(key)
-            return False
+            async def _collect_run() -> Any:
+                async for event in run.events():
+                    if event.type == "output.ready":
+                        outputs.append(event.payload)
+                return await run.result()
 
-        outputs = [item for item in outputs if item.target_umo == umo]
-        # 调用了发送工具时不再发正文，沿用旧转述路径的去重行为。
-        deliver = [item for item in outputs if item.source == "tool"] or outputs
-        delivered_any = False
-        for item in deliver:
-            if (
-                not self.registry.epoch_active(umo, task["epoch"])
-                or await manager.get_curr_conversation_id(umo) != cid
-            ):
+            timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
+            try:
+                result = await asyncio.wait_for(_collect_run(), timeout=timeout_s)
+            except asyncio.TimeoutError as exc:
+                with contextlib.suppress(Exception):
+                    await run.cancel()
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）") from exc
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await run.cancel()
+                raise
+
+            if result.status == TurnStatus.FAILED:
+                err_info = getattr(result, "error", None)
+                err_msg = (
+                    getattr(err_info, "message", None)
+                    or str(err_info or getattr(result, "reason", "") or "unknown error")
+                )
+                raise RuntimeError(f"管家转述主会话执行失败: {err_msg}")
+            if result.status != TurnStatus.COMPLETED:
+                return False
+
+            if await _is_stale():
                 self._record_receipt(key)
-                return delivered_any
-            if not await self.context.send_message(umo, chain_from_content(item.content)):
-                raise RuntimeError("管家转述未投递到原会话")
-            delivered_any = True
+                return False
+
+            outputs = [item for item in outputs if item.target_umo == umo]
+            # 调用了发送工具时不再发正文，沿用旧转述路径的去重行为。
+            deliver = [item for item in outputs if item.source == "tool"] or outputs
+            if not deliver:
+                raise RuntimeError("管家转述主会话未产生可投递到原会话的输出")
+            pending_cache[key] = deliver
+
+        from .harness.events_shim import ScopedContext
+
+        def _delivery_allowed() -> bool:
+            return self.registry.epoch_active(umo, task["epoch"])
+
+        guarded_ctx = ScopedContext(self.context, _delivery_allowed)
+        delivered_any = False
+        seen_fingerprints: dict[str, int] = {}
+        for index, item in enumerate(deliver):
+            fingerprint = _relay_output_fingerprint(item)
+            occ = seen_fingerprints.get(fingerprint, 0)
+            seen_fingerprints[fingerprint] = occ + 1
+            idx_receipt, sha_receipt = _relay_output_receipt_ids(key, index, fingerprint, occ)
+            if self._has_receipt(idx_receipt) or self._has_receipt(sha_receipt):
+                delivered_any = True
+                continue
+            async with self._chat_delivery_lock(umo):
+                if await _is_stale():
+                    self._record_receipt(key)
+                    return delivered_any
+                sent_ok = await guarded_ctx.send_message(umo, chain_from_content(item.content))
+                if not sent_ok:
+                    if not _delivery_allowed():
+                        self._record_receipt(key)
+                        return delivered_any
+                    raise RuntimeError("管家转述未投递到原会话")
+                self._record_output_receipt(idx_receipt, sha_receipt)
+                delivered_any = True
         self._record_receipt(key)
         return delivered_any
 
@@ -1033,7 +1139,14 @@ class MaidAgent(Star):
             active_event_registry.unregister(cron_event)
 
     def _record_receipt(self, key: str) -> None:
-        self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
+        self._pending_relay_cache().pop(key, None)
+        escaped = _escape_sql_like(key)
+        with self.db.transaction():
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
+            self.db.execute(
+                "DELETE FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
+                (f"{escaped}:idx:%", f"{escaped}:sha:%"),
+            )
 
     @filter.llm_tool(name=MAID_SEND_MESSAGE_TOOL_NAME)
     async def maid_send_message(

@@ -1400,7 +1400,10 @@ class DriverRegistry:
             )
         except ValueError as exc:
             allowed = getattr(self.config, "allowed_agent_names", None)
-            if allowed and "可用 agents:" not in str(exc) and "没有可验证的工具配置" not in str(exc) and "人格不存在" not in str(exc):
+            if allowed and not any(
+                marker in str(exc)
+                for marker in ("可用 agents:", "没有可验证的工具配置", "人格不存在", "同名", "歧义")
+            ):
                 raise ValueError(f"{exc}（可用 agents: {', '.join(allowed)}）") from exc
             raise
 

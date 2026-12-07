@@ -22,17 +22,23 @@ modules stay clean, readable, and decoupled from AstrBot internal layout changes
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 import inspect
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 from weakref import WeakKeyDictionary
 
 from astrbot.api import logger
 
 _provider_config_locks: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+_legacy_orchestrator_locks: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+_fallback_legacy_locks: dict[int, asyncio.Lock] = {}
+_failed_legacy_reload_ids: set[int] = set()
+
+DEFAULT_COMPUTER_USE_RUNTIME = "none"
 
 _DEFAULT_SUBAGENT_TOOL_NAMES = frozenset(
     {
@@ -46,14 +52,33 @@ _DEFAULT_SUBAGENT_TOOL_NAMES = frozenset(
 )
 
 
+def _is_missing_module_error(exc: ModuleNotFoundError, candidate: str) -> bool:
+    """Return True only when ``candidate`` itself (or one of its parent packages) is absent."""
+    missing = getattr(exc, "name", None)
+    if not isinstance(missing, str) or not missing:
+        return False
+    return candidate == missing or candidate.startswith(f"{missing}.")
+
+
 def _import_attr(candidates: tuple[tuple[str, str], ...], *, required: bool = True) -> Any:
-    """Import the first available ``(module_path, attr_name)`` pair."""
+    """Import the first available ``(module_path, attr_name)`` pair.
+
+    Only missing candidate modules (or missing parent packages) and absent exports
+    fall through to the next candidate; broken transitive dependency imports inside a
+    present module propagate so real runtime errors are never masked.
+    """
     last_error: Exception | None = None
     for module_name, attr_name in candidates:
         try:
             module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if _is_missing_module_error(exc, module_name):
+                last_error = exc
+                continue
+            raise
+        try:
             return getattr(module, attr_name)
-        except (ImportError, AttributeError) as exc:
+        except AttributeError as exc:
             last_error = exc
             continue
     if required:
@@ -63,14 +88,16 @@ def _import_attr(candidates: tuple[tuple[str, str], ...], *, required: bool = Tr
 
 
 def _import_module(candidates: tuple[str, ...], *, required: bool = True) -> Any:
-    """Import the first available module from ``candidates``."""
+    """Import the first available module from ``candidates`` without hiding dependency failures."""
     last_error: Exception | None = None
     for module_name in candidates:
         try:
             return importlib.import_module(module_name)
-        except ImportError as exc:
-            last_error = exc
-            continue
+        except ModuleNotFoundError as exc:
+            if _is_missing_module_error(exc, module_name):
+                last_error = exc
+                continue
+            raise
     if required:
         raise ImportError(
             f"无法导入 AstrBot 模块（已尝试: {', '.join(candidates)}）"
@@ -424,6 +451,15 @@ def get_agent_runner_config(config: Any) -> dict[str, Any]:
     return {}
 
 
+def get_computer_use_runtime(provider_settings: Any) -> str:
+    """Return normalized ``computer_use_runtime`` using AstrBot's ``none`` default."""
+    if not isinstance(provider_settings, dict):
+        return DEFAULT_COMPUTER_USE_RUNTIME
+    raw = provider_settings.get("computer_use_runtime")
+    value = str(raw).strip() if raw is not None else ""
+    return value or DEFAULT_COMPUTER_USE_RUNTIME
+
+
 def resolve_session_plugins_name(context: Any, umo: str) -> list[str] | None:
     """Resolve ``event.plugins_name`` from session ``plugin_set`` safely."""
     if context is None or not callable(getattr(context, "get_config", None)):
@@ -495,8 +531,25 @@ def _default_legacy_subagent_entry(name: str, default_persona: str) -> dict[str,
         "system_prompt": default_persona,
         "public_description": "把任务转交给管家执行",
         "provider_id": None,
-        "tools": None,
+        # Least-privilege default: administrators explicitly opt in to plugin or shell tools.
+        "tools": [],
     }
+
+
+def _legacy_orchestrator_lock(orchestrator: Any) -> asyncio.Lock:
+    try:
+        lock = _legacy_orchestrator_locks.get(orchestrator)
+        if lock is None:
+            lock = asyncio.Lock()
+            _legacy_orchestrator_locks[orchestrator] = lock
+        return lock
+    except TypeError:
+        key = id(orchestrator)
+        lock = _fallback_legacy_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _fallback_legacy_locks[key] = lock
+        return lock
 
 
 @asynccontextmanager
@@ -516,12 +569,62 @@ def _build_stored_agent_config(name: str, default_persona: str) -> Any:
         )
     )
     return stored_cls(
-        config_id=str(uuid5(NAMESPACE_URL, f"astrbot:agent-config:{name}")),
+        config_id=str(uuid5(NAMESPACE_URL, f"astrbot:maid-default-worker:{name}")),
         name=name,
         description="把任务转交给管家执行",
         runtime="astrbot",
-        config={"persona": {"system_prompt": default_persona, "tools": None}},
+        # Least-privilege default: avoid unrestricted tools=None on auto-created workers.
+        config={"persona": {"system_prompt": default_persona, "tools": []}},
     )
+
+
+def _is_migrated_legacy_worker(entry: Any) -> bool:
+    """Detect AstrBot 4.29->4.30 migrated AgentConfig records whose inline tools were stripped.
+
+    AstrBot's migrator creates deterministic UUIDv5 IDs in the ``astrbot:agent-config:<name>``
+    namespace (while native Dashboard creation uses random UUIDv4 IDs).
+    """
+    config_id = str(getattr(entry, "config_id", "") or "").strip()
+    name = str(getattr(entry, "name", "") or "")
+    if not config_id or not name:
+        return False
+    if config_id == str(uuid5(NAMESPACE_URL, f"astrbot:agent-config:{name}")):
+        return True
+    default_id = str(uuid5(NAMESPACE_URL, f"astrbot:maid-default-worker:{name}"))
+    if config_id == default_id:
+        return False
+    try:
+        return UUID(config_id).version == 5
+    except ValueError:
+        return False
+
+
+def _select_named_record(
+    records: list[tuple[str, Any]],
+    target_name: str,
+) -> Any | None:
+    """Prefer exact-name matches; fall back to case-insensitive only when unique.
+
+    Raises ``ValueError`` if duplicate exact names or ambiguous case-only matches exist.
+    """
+    target = target_name.strip()
+    if not target:
+        return None
+    exact = [record for name, record in records if name == target]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ValueError(f"存在多个同名管家配置: {target}，请在 AstrBot 中修改名称以消除歧义")
+
+    folded = target.casefold()
+    ci_matches = [record for name, record in records if name.casefold() == folded]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    if len(ci_matches) > 1:
+        raise ValueError(
+            f"管家名称 {target} 匹配到多个仅大小写不同的配置，请使用精确名称或消除重名歧义"
+        )
+    return None
 
 
 async def list_worker_names(context: Any) -> list[str]:
@@ -556,10 +659,11 @@ async def ensure_default_worker(
     """Idempotently ensure a default worker exists when none are configured.
 
     - AstrBot 4.30+: checks ``AgentConfigStore.list()`` under ``store.lock`` and
-      persists a ``StoredAgentConfig`` only if no ``runtime == "astrbot"`` record
-      exists (never overwrites existing/disabled entries).
-    - AstrBot <=4.29: checks ``subagent_orchestrator.agents`` in config and reloads
-      ``context.subagent_orchestrator``.
+      persists a least-privilege ``StoredAgentConfig`` (``tools=[]``) only if no
+      ``runtime == "astrbot"`` record exists (never overwrites existing/disabled entries).
+    - AstrBot <=4.29: serializes check-and-write under a per-orchestrator lock,
+      preserves concurrently added workers, and rolls back on ``reload_from_config``
+      failure so subsequent dispatches can recover without a restart.
     """
     try:
         name = str(getattr(config, "default_agent_name", "") or "butler").strip() or "butler"
@@ -576,14 +680,49 @@ async def ensure_default_worker(
         orchestrator = getattr(context_or_store, "subagent_orchestrator", None)
         if orchestrator is None:
             return False
-        cfg = context_or_store.get_config()
-        orch_cfg = dict(cfg.get("subagent_orchestrator", {}) or {})
-        if orch_cfg.get("agents"):
-            return False
-        orch_cfg["agents"] = [_default_legacy_subagent_entry(name, default_persona)]
-        cfg["subagent_orchestrator"] = orch_cfg
-        cfg.save_config()
-        await orchestrator.reload_from_config(orch_cfg)
+        orch_id = id(orchestrator)
+        async with _legacy_orchestrator_lock(orchestrator):
+            cfg = context_or_store.get_config()
+            had_key = "subagent_orchestrator" in cfg
+            raw_orch = cfg.get("subagent_orchestrator")
+            orch_cfg = dict(raw_orch or {}) if isinstance(raw_orch, dict) else {}
+            if orch_cfg.get("agents"):
+                if orch_id in _failed_legacy_reload_ids and not _list_legacy_handoffs(
+                    context_or_store
+                ):
+                    await orchestrator.reload_from_config(orch_cfg)
+                    _failed_legacy_reload_ids.discard(orch_id)
+                    return True
+                return False
+
+            previous_orch = copy.deepcopy(raw_orch)
+            new_orch = {
+                **orch_cfg,
+                "agents": [_default_legacy_subagent_entry(name, default_persona)],
+            }
+            # Re-read right before mutating so concurrent admin updates are never clobbered.
+            latest_raw = cfg.get("subagent_orchestrator")
+            if isinstance(latest_raw, dict) and latest_raw.get("agents"):
+                return False
+            cfg["subagent_orchestrator"] = new_orch
+            cfg.save_config()
+            try:
+                await orchestrator.reload_from_config(new_orch)
+            except Exception:
+                try:
+                    if had_key:
+                        cfg["subagent_orchestrator"] = previous_orch
+                    else:
+                        cfg.pop("subagent_orchestrator", None)
+                    cfg.save_config()
+                except Exception as rollback_exc:  # noqa: BLE001
+                    _failed_legacy_reload_ids.add(orch_id)
+                    logger.warning(
+                        "[大小姐模式] 回滚默认 subagent 配置失败，下次派发将重试重载: %s",
+                        rollback_exc,
+                    )
+                raise
+            _failed_legacy_reload_ids.discard(orch_id)
         logger.warning("[大小姐模式] 未配置任何 subagent，已自动创建默认 subagent: %s", name)
         return True
     except Exception as exc:  # noqa: BLE001
@@ -598,20 +737,23 @@ def _resolve_legacy_worker(
     fallback_agent_name: str | None = None,
 ) -> tuple[WorkerSpec, str]:
     handoffs = _list_legacy_handoffs(context)
-    by_name: dict[str, Any] = {}
+    named_handoffs: list[tuple[str, Any]] = []
     for handoff in handoffs:
         raw_name = getattr(getattr(handoff, "agent", None), "name", None)
         if isinstance(raw_name, str) and raw_name.strip():
-            by_name.setdefault(raw_name.strip().casefold(), handoff)
+            named_handoffs.append((raw_name.strip(), handoff))
 
-    target_key = agent_name.strip().casefold()
-    selected = by_name.get(target_key)
-    if selected is None and fallback_agent_name:
-        fallback_key = fallback_agent_name.strip().casefold()
-        if fallback_key != target_key and fallback_key in by_name:
-            selected = by_name[fallback_key]
+    selected = _select_named_record(named_handoffs, agent_name)
+    if (
+        selected is None
+        and fallback_agent_name
+        and fallback_agent_name.strip().casefold() != agent_name.strip().casefold()
+    ):
+        selected = _select_named_record(named_handoffs, fallback_agent_name)
+        if selected is not None:
             fallback_resolved = (
-                getattr(getattr(selected, "agent", None), "name", None) or fallback_agent_name
+                getattr(getattr(selected, "agent", None), "name", None)
+                or fallback_agent_name
             )
             logger.warning(
                 "[大小姐模式] 未找到名为 %s 的子 agent，已回退到默认子 agent: %s",
@@ -651,17 +793,21 @@ async def resolve_worker(
             fallback_agent_name=fallback_agent_name,
         )
 
-    entries = {
-        entry.name.strip().casefold(): entry
+    enabled_records: list[tuple[str, Any]] = [
+        (str(entry.name).strip(), entry)
         for entry in await store.list()
-        if getattr(entry, "enabled", False) and getattr(entry, "runtime", "") == "astrbot"
-    }
-    target_key = agent_name.strip().casefold()
-    selected = entries.get(target_key)
-    if selected is None and fallback_agent_name:
-        fallback_key = fallback_agent_name.strip().casefold()
-        if fallback_key != target_key and fallback_key in entries:
-            selected = entries[fallback_key]
+        if getattr(entry, "enabled", False)
+        and getattr(entry, "runtime", "") == "astrbot"
+        and str(getattr(entry, "name", "") or "").strip()
+    ]
+    selected = _select_named_record(enabled_records, agent_name)
+    if (
+        selected is None
+        and fallback_agent_name
+        and fallback_agent_name.strip().casefold() != agent_name.strip().casefold()
+    ):
+        selected = _select_named_record(enabled_records, fallback_agent_name)
+        if selected is not None:
             logger.warning(
                 "[大小姐模式] 未找到管家 %s，已回退到默认管家: %s",
                 agent_name,
@@ -683,12 +829,20 @@ async def resolve_worker(
         if profile is None:
             raise ValueError(f"管家的人格不存在: {persona_id}")
 
-    # Fail-closed for migrated 4.29->4.30 records whose inline tools were dropped
-    # by AstrBot's migrator and which have no linked persona yet.
-    if profile is None and "tools" not in persona:
+    if profile is not None:
+        tools = profile.get("tools")
+    elif "tools" in persona:
+        tools = persona.get("tools")
+    elif _is_migrated_legacy_worker(selected):
+        # Fail-closed for migrated 4.29->4.30 records whose inline tools were dropped
+        # by AstrBot's migrator and which have no linked persona yet.
         raise ValueError(
             f"管家 {selected.name} 没有可验证的工具配置，请在 AstrBot 关联管家人格"
         )
+    else:
+        # Native AstrBot 4.30 Dashboard workers created without a persona override omit
+        # ``tools``; run them with an explicit least-privilege empty selection (never None).
+        tools = []
 
     provider_id = str(model_cfg.get("provider_id") or "").strip() or None
     system_prompt = (
@@ -696,7 +850,6 @@ async def resolve_worker(
         or persona.get("system_prompt")
         or default_persona
     )
-    tools = profile.get("tools") if profile is not None else persona.get("tools")
     begin_dialogs = (
         list(profile.get("_begin_dialogs_processed") or [])
         if profile is not None
@@ -755,6 +908,44 @@ def filter_session_tools(event: Any, tools: Any) -> Any:
     return tools
 
 
+def _find_candidate_tool(
+    item: Any,
+    candidates: list[Any],
+    *,
+    tool_ref_fn: Any = None,
+) -> Any | None:
+    """Match a direct ``FunctionTool`` selection strictly against session-filtered ``candidates``."""
+    for cand in candidates:
+        if cand is item:
+            return cand if getattr(cand, "active", True) else None
+    if callable(tool_ref_fn):
+        try:
+            target_ref = tool_ref_fn(item)
+        except Exception:  # noqa: BLE001
+            target_ref = None
+        if target_ref is not None:
+            for cand in candidates:
+                if not getattr(cand, "active", True):
+                    continue
+                try:
+                    if tool_ref_fn(cand) == target_ref:
+                        return cand
+                except Exception:  # noqa: BLE001
+                    continue
+            return None
+    item_name = getattr(item, "name", None)
+    item_mp = getattr(item, "handler_module_path", None)
+    for cand in candidates:
+        if not getattr(cand, "active", True):
+            continue
+        if (
+            getattr(cand, "name", None) == item_name
+            and getattr(cand, "handler_module_path", None) == item_mp
+        ):
+            return cand
+    return None
+
+
 def resolve_selected_tools(
     selection: Any,
     candidates: list[Any],
@@ -762,9 +953,17 @@ def resolve_selected_tools(
     tool_mgr: Any = None,
     runtime_tools: dict[str, Any] | None = None,
 ) -> list[Any]:
-    """Resolve a worker tool selection across 4.30 ``resolve_tools`` and 4.29 rules."""
+    """Resolve a worker tool selection across 4.30 ``resolve_tools`` and 4.29 rules.
+
+    Direct ``FunctionTool`` entries are only included when they remain present in the
+    session-filtered ``candidates``, so tools from session-excluded plugins never leak.
+    """
     resolve_fn = _import_attr(
         (("astrbot.core.resource_settings", "resolve_tools"),),
+        required=False,
+    )
+    tool_ref_fn = _import_attr(
+        (("astrbot.core.resource_settings", "tool_ref"),),
         required=False,
     )
     if callable(resolve_fn):
@@ -774,8 +973,9 @@ def resolve_selected_tools(
             resolved = resolve_fn(symbolic, candidates) if symbolic else []
             by_name = {t.name: t for t in resolved}
             for item in direct_tools:
-                if getattr(item, "active", True):
-                    by_name.setdefault(item.name, item)
+                matched = _find_candidate_tool(item, candidates, tool_ref_fn=tool_ref_fn)
+                if matched is not None:
+                    by_name.setdefault(matched.name, matched)
             return list(by_name.values())
         return list(resolve_fn(selection, candidates))
 
@@ -794,17 +994,14 @@ def resolve_selected_tools(
     rt_map = runtime_tools or {}
     for item in selection:
         if isinstance(item, FunctionTool):
-            if getattr(item, "active", True):
-                selected[item.name] = item
+            matched = _find_candidate_tool(item, candidates, tool_ref_fn=tool_ref_fn)
+            if matched is not None:
+                selected[matched.name] = matched
             continue
         name = str(item).strip()
         if not name:
             continue
         found = by_name.get(name)
-        if found is None and tool_mgr is not None:
-            cand = tool_mgr.get_func(name)
-            if cand is not None and getattr(cand, "active", True):
-                found = cand
         if found is None:
             cand = rt_map.get(name)
             if cand is not None and getattr(cand, "active", True):
@@ -909,6 +1106,7 @@ def resolve_legacy_relay_api() -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_COMPUTER_USE_RUNTIME",
     "AgentContextWrapper",
     "AgentPermissions",
     "AstrAgentContext",
@@ -929,6 +1127,7 @@ __all__ = [
     "get_agent_runner_config",
     "get_builtin_tool",
     "get_computer_tools_module",
+    "get_computer_use_runtime",
     "get_maid_notification",
     "get_send_message_tool",
     "get_send_message_tool_class",

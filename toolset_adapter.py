@@ -31,6 +31,7 @@ from .astrbot_compat import (
     get_agent_runner_config,
     get_builtin_tool,
     get_computer_tools_module,
+    get_computer_use_runtime,
     get_send_message_tool,
     resolve_selected_tools,
 )
@@ -124,8 +125,10 @@ def apply_main_tool_policy(
     - ``hide_native_tools=True``: keep only the five ``maid_*`` tools (plus any
       tools explicitly listed in ``native_tool_whitelist``) so the main model
       delegates to the maid instead of calling AstrBot native tools.
-    - Otherwise, when ``hide_transfer_tools=True``: drop all ``transfer_to_*``
-      handoff tools while keeping the maid tools and the rest of the native tools.
+    - Otherwise, when ``hide_transfer_tools=True``: drop AstrBot native handoff /
+      subagent delegation tools (``transfer_to_*`` on 4.29 and ``SUBAGENT_TOOL_NAMES``
+      such as ``spawn_agent`` / ``list_agents`` on 4.30+) plus ``maid_deliver_file``
+      while keeping the maid tools and the rest of the native tools.
     - Both flags off: keep everything else.
 
     The maid-only tools (``maid_report`` / ``maid_read``) are always removed.
@@ -194,7 +197,7 @@ def build_child_toolset(
       builtin file tools.
     """
     provider_settings = _load_provider_settings(context, umo)
-    runtime = str(provider_settings.get("computer_use_runtime", "local"))
+    runtime = get_computer_use_runtime(provider_settings)
     tool_mgr = context.get_llm_tool_manager() if hasattr(context, "get_llm_tool_manager") else None
     runtime_computer_tools = _get_runtime_computer_tools(runtime, tool_mgr, provider_settings)
 

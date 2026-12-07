@@ -513,12 +513,16 @@ class ApiProxy:
         session_id = str(payload.get("sessionId") or "")
         preset = str(payload.get("agentPreset") or "")
         log = self._require_session(session_id)
-        if any(e.get("type") == "turn/start" for e in log.read_events()):
-            raise RpcError(
-                "agent-preset-locked",
-                "会话已开始对话，不能更换 agent 组合。",
-                {"sessionId": session_id, "agentPreset": preset},
-            )
+
+        def _ensure_session_unlocked() -> None:
+            if any(e.get("type") == "turn/start" for e in log.read_events()):
+                raise RpcError(
+                    "agent-preset-locked",
+                    "会话已开始对话，不能更换 agent 组合。",
+                    {"sessionId": session_id, "agentPreset": preset},
+                )
+
+        _ensure_session_unlocked()
         entries = await self._preset_entries()
         if not preset or preset not in {entry["id"] for entry in entries}:
             raise RpcError(
@@ -526,6 +530,9 @@ class ApiProxy:
                 f"未知的 agent 组合: {preset}",
                 {"agentPreset": preset, "available": [e["id"] for e in entries]},
             )
+        # Recheck after awaiting store.list() so a concurrent session_prompt cannot
+        # start the first turn while presets were being enumerated.
+        _ensure_session_unlocked()
         log.update_meta(agentName=preset)
         header = log.load_header() or {}
         header["agentPreset"] = preset

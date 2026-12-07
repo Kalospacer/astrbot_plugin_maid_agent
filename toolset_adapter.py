@@ -55,7 +55,7 @@ MEMORY_INDEX_FILENAME = "MEMORY.md"
 MEMORY_MAX_LINES = 200
 MEMORY_MAX_BYTES = 25_000
 
-_RECURSION_TOOL_NAMES = frozenset(MAID_TOOL_NAMES) | SUBAGENT_TOOL_NAMES
+_RECURSION_TOOL_NAMES = frozenset(MAID_TOOL_NAMES)
 _HANDOFF_TOOL_PREFIX = "transfer_to_"
 
 _UNSET = object()
@@ -88,12 +88,30 @@ _CUA_TOOL_CLASS_NAMES = (
 )
 
 
+def _is_native_subagent_tool(tool: FunctionTool) -> bool:
+    """Identify AstrBot native subagent delegation tools by ownership, not name alone."""
+    if tool.name not in SUBAGENT_TOOL_NAMES:
+        return False
+    ref = getattr(tool, "resource_ref", None)
+    source = getattr(ref, "source", None) if ref is not None else None
+    if source is not None:
+        return source in ("builtin", "native", "core", "system")
+    mod_path = str(getattr(tool, "handler_module_path", None) or "")
+    if mod_path:
+        return mod_path == "astrbot" or mod_path.startswith("astrbot.")
+    origin = str(getattr(tool, "origin", None) or "")
+    if origin:
+        return origin in ("builtin", "native", "core", "system", "local")
+    tool_mod = getattr(type(tool), "__module__", "") or ""
+    return tool_mod == "astrbot" or tool_mod.startswith("astrbot.")
+
+
 def _is_handoff_tool(tool: FunctionTool) -> bool:
-    return tool.name in SUBAGENT_TOOL_NAMES or tool.name.startswith(_HANDOFF_TOOL_PREFIX)
+    return _is_native_subagent_tool(tool) or tool.name.startswith(_HANDOFF_TOOL_PREFIX)
 
 
 def _is_recursion_tool(tool: FunctionTool) -> bool:
-    return tool.name in _RECURSION_TOOL_NAMES
+    return tool.name in _RECURSION_TOOL_NAMES or _is_native_subagent_tool(tool)
 
 
 def _sanitize_child_toolset(tools: ToolSet | None) -> ToolSet | None:

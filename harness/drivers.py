@@ -28,6 +28,7 @@ from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.message.components import File, Image
 
 from ..astrbot_compat import (
+    WorkerNotFoundError,
     WorkerSpec,
     extract_stream_delta,
     get_agent_config_store,
@@ -522,7 +523,16 @@ class SessionDriver:
             raise ValueError("会话缺少配置的管家名称。")
         umo = self.umo
 
-        worker, resolved_name = await self.registry.resolve_worker(agent_name)
+        try:
+            worker, resolved_name = await self.registry.resolve_worker(agent_name)
+        except Exception:
+            if self._stop_requested:
+                await self._emit_end(turn, c.reason_aborted("user"))
+                return {"status": "stopped", "result": "", "error": ""}
+            raise
+        if self._stop_requested:
+            await self._emit_end(turn, c.reason_aborted("user"))
+            return {"status": "stopped", "result": "", "error": ""}
         meta = self.log.load_meta()
         child_event = self.registry.build_child_event(
             umo,
@@ -1398,13 +1408,10 @@ class DriverRegistry:
                 fallback_agent_name=fallback or None,
                 default_persona=MAID_AGENT_PERSONA,
             )
-        except ValueError as exc:
+        except WorkerNotFoundError as exc:
             allowed = getattr(self.config, "allowed_agent_names", None)
-            if allowed and not any(
-                marker in str(exc)
-                for marker in ("可用 agents:", "没有可验证的工具配置", "人格不存在", "同名", "歧义")
-            ):
-                raise ValueError(f"{exc}（可用 agents: {', '.join(allowed)}）") from exc
+            if allowed:
+                raise WorkerNotFoundError(f"{exc}（可用 agents: {', '.join(allowed)}）") from exc
             raise
 
     def resolve_handoff(self, agent_name: str):

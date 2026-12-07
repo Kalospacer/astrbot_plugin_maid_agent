@@ -397,25 +397,82 @@ async def test_ensure_default_worker_v429_orchestrator_idempotent_rollback_and_c
     assert admin_cfg["subagent_orchestrator"]["agents"] == [{"name": "admin_worker", "enabled": False}]
     admin_orch.reload_from_config.assert_not_awaited()
 
-    # Concurrent calls serialize and do not clobber each other.
+    # Initial save_config() failure restores prior in-memory config so the next dispatch recovers.
+    save_fail_cfg = _FakeCfg({"subagent_orchestrator": {"agents": []}})
+    fail_once = {"boom": True}
+
+    def _flaky_save():
+        if fail_once["boom"]:
+            fail_once["boom"] = False
+            raise OSError("disk temporarily full")
+
+    save_fail_cfg.save_config = _flaky_save
+    save_fail_orch = SimpleNamespace(handoffs=[], reload_from_config=AsyncMock())
+    save_fail_ctx = SimpleNamespace(subagent_orchestrator=save_fail_orch, get_config=lambda: save_fail_cfg)
+    assert await ensure_default_subagent(save_fail_ctx, cfg) is False
+    assert save_fail_cfg["subagent_orchestrator"]["agents"] == []
+    assert await ensure_default_subagent(save_fail_ctx, cfg) is True
+    assert len(save_fail_cfg["subagent_orchestrator"]["agents"]) == 1
+    save_fail_orch.reload_from_config.assert_awaited_once()
+
+    # Cancelled reload also rolls back saved config and preserves CancelledError semantics.
+    cancel_cfg = _FakeCfg({"subagent_orchestrator": {"agents": []}})
+    cancel_orch = SimpleNamespace(
+        handoffs=[],
+        reload_from_config=AsyncMock(side_effect=asyncio.CancelledError()),
+    )
+    cancel_ctx = SimpleNamespace(subagent_orchestrator=cancel_orch, get_config=lambda: cancel_cfg)
+    with pytest.raises(asyncio.CancelledError):
+        await ensure_default_subagent(cancel_ctx, cfg)
+    assert cancel_cfg["subagent_orchestrator"]["agents"] == []
+
+    # Concurrent calls serialize: first reload fails after second call starts, so the
+    # second call must wait for rollback, retry initialization, and install the worker.
     conc_cfg = _FakeCfg({"subagent_orchestrator": {"agents": []}})
     reload_gate = asyncio.Event()
     reload_started = asyncio.Event()
+    reload_attempt = {"n": 0}
 
-    async def _slow_reload(_orch_cfg):
-        reload_started.set()
-        await reload_gate.wait()
+    async def _slow_then_recover(_orch_cfg):
+        reload_attempt["n"] += 1
+        if reload_attempt["n"] == 1:
+            reload_started.set()
+            await reload_gate.wait()
+            raise RuntimeError("transient reload failure")
 
-    conc_orch = SimpleNamespace(handoffs=[], reload_from_config=AsyncMock(side_effect=_slow_reload))
+    conc_orch = SimpleNamespace(
+        handoffs=[],
+        reload_from_config=AsyncMock(side_effect=_slow_then_recover),
+    )
     conc_ctx = SimpleNamespace(subagent_orchestrator=conc_orch, get_config=lambda: conc_cfg)
     t1 = asyncio.create_task(ensure_default_subagent(conc_ctx, cfg))
-    await reload_started.wait()
-    t2 = asyncio.create_task(ensure_default_subagent(conc_ctx, cfg))
-    await asyncio.sleep(0)
-    reload_gate.set()
-    r1, r2 = await asyncio.gather(t1, t2)
-    assert (r1, r2) == (True, False)
-    conc_orch.reload_from_config.assert_awaited_once()
+    t2 = None
+    try:
+        wait_started = asyncio.create_task(reload_started.wait())
+        done, pending = await asyncio.wait(
+            {wait_started, t1},
+            timeout=2.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            if p is wait_started:
+                p.cancel()
+        assert wait_started in done, "first ensure_default_subagent did not reach reload_from_config"
+        t2 = asyncio.create_task(ensure_default_subagent(conc_ctx, cfg))
+        await asyncio.sleep(0)
+        assert not t2.done(), "second call must wait for the per-orchestrator lock"
+        reload_gate.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert (r1, r2) == (False, True)
+        assert conc_orch.reload_from_config.await_count == 2
+        assert len(conc_cfg["subagent_orchestrator"]["agents"]) == 1
+    finally:
+        reload_gate.set()
+        for task_obj in (t1, t2):
+            if task_obj is not None and not task_obj.done():
+                task_obj.cancel()
+                with pytest.raises((asyncio.CancelledError, Exception)):
+                    await task_obj
 
 
 @pytest.mark.asyncio
@@ -566,21 +623,47 @@ async def test_resolve_worker_v429_handoff_and_api_presets(tmp_path):
                 config={"model": {"provider_id": "p-430"}, "persona": {"system_prompt": "ok", "tools": None}},
             ),
             _FakeStoredConfig(config_id="c2", name="other", enabled=False),
+            _FakeStoredConfig(config_id="c3", name="Research", config={"persona": {"tools": []}}),
+            _FakeStoredConfig(config_id="c4", name="research", config={"persona": {"tools": []}}),
+            _FakeStoredConfig(config_id="c5", name="dup_worker", config={"persona": {"tools": []}}),
+            _FakeStoredConfig(config_id="c6", name="dup_worker", config={"persona": {"tools": []}}),
         ])
         ctx_430 = _v430_context(cfg_store)
         ctx_430.get_current_chat_provider_id = AsyncMock(return_value="p-default")
         ctx_430.get_all_providers = lambda: []
-        registry_430 = DriverRegistry(ctx_430, store, mux, host, MaidModeConfig(allowed_agent_names=["butler", "other"]))
+        registry_430 = DriverRegistry(
+            ctx_430,
+            store,
+            mux,
+            host,
+            MaidModeConfig(allowed_agent_names=["butler", "other", "Research", "research", "dup_worker"]),
+        )
         api_430 = ApiProxy(store=store, registry=registry_430, config_holder=SimpleNamespace())
         presets_430 = await api_430.preset_list({})
-        assert [p["id"] for p in presets_430["presets"]] == ["butler"]
+        # Ambiguous exact-duplicate worker is excluded; case-distinct exact names stay selectable.
+        assert [p["id"] for p in presets_430["presets"]] == ["Research", "butler", "research"]
+
+        # Typed not-found error still appends allowed agents even when missing name contains "同名".
+        registry_no_fb = DriverRegistry(
+            ctx_430,
+            store,
+            mux,
+            host,
+            MaidModeConfig(default_agent_name="nonexistent_default", allowed_agent_names=["butler", "Research"]),
+        )
+        with pytest.raises(ValueError, match="可用 agents:"):
+            await registry_no_fb.resolve_worker("不存在的同名管家")
+        # Ambiguous worker error does not get wrapped with "可用 agents:".
+        with pytest.raises(ValueError, match="同名") as amb_exc:
+            await registry_430.resolve_worker("dup_worker")
+        assert "可用 agents:" not in str(amb_exc.value)
 
         log = store.create_session(meta={"umo": "u:1", "agentName": "butler"})
         models = await api_430.session_models({"sessionId": log.session_id})
         assert models["current"]["provider"] == "p-430"
 
-        # preset_select rechecks turn/start after awaiting store.list() so concurrent
-        # session_prompt cannot be overwritten once a turn has begun.
+        # preset_select rechecks session existence & turn/start after awaiting store.list()
+        # so concurrent session_prompt or session_delete cannot race.
         list_entered = asyncio.Event()
         release_list = asyncio.Event()
 
@@ -600,14 +683,60 @@ async def test_resolve_worker_v429_handoff_and_api_presets(tmp_path):
         select_task = asyncio.create_task(
             api_430.preset_select({"sessionId": log.session_id, "agentPreset": "research"})
         )
-        await list_entered.wait()
-        log.append("turn/start", {"turn": 1})
-        release_list.set()
-        with pytest.raises(RpcError) as exc_info:
-            await select_task
-        assert exc_info.value.code == "agent-preset-locked"
-        assert log.load_meta()["agentName"] == "butler"
-        assert driver.agent_name == "butler"
+        try:
+            wait_entered = asyncio.create_task(list_entered.wait())
+            done, pending = await asyncio.wait(
+                {wait_entered, select_task},
+                timeout=2.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                if p is wait_entered:
+                    p.cancel()
+            assert wait_entered in done, "preset_select did not reach store.list()"
+            log.append("turn/start", {"turn": 1})
+            release_list.set()
+            with pytest.raises(RpcError) as exc_info:
+                await select_task
+            assert exc_info.value.code == "agent-preset-locked"
+            assert log.load_meta()["agentName"] == "butler"
+            assert driver.agent_name == "butler"
+        finally:
+            release_list.set()
+            if not select_task.done():
+                select_task.cancel()
+                with pytest.raises((asyncio.CancelledError, Exception)):
+                    await select_task
+
+        # If the session is deleted while preset enumeration awaits, preset_select rejects cleanly.
+        log_del = store.create_session(meta={"umo": "u:2", "agentName": "butler"})
+        list_entered.clear()
+        release_list.clear()
+        del_task = asyncio.create_task(
+            api_430.preset_select({"sessionId": log_del.session_id, "agentPreset": "research"})
+        )
+        try:
+            wait_entered = asyncio.create_task(list_entered.wait())
+            done, pending = await asyncio.wait(
+                {wait_entered, del_task},
+                timeout=2.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                if p is wait_entered:
+                    p.cancel()
+            assert wait_entered in done
+            store.delete_session(log_del.session_id)
+            release_list.set()
+            with pytest.raises(RpcError) as del_exc:
+                await del_task
+            assert del_exc.value.code == "session-not-found"
+        finally:
+            release_list.set()
+            if not del_task.done():
+                del_task.cancel()
+                with pytest.raises((asyncio.CancelledError, Exception)):
+                    await del_task
     finally:
         db.close()
 
@@ -806,13 +935,72 @@ def test_build_child_toolset_source_qualified_selection_preserves_duplicate_name
         plugins_name=None,
         platform_meta=SimpleNamespace(support_proactive_message=False),
     )
-    selection = [{"kind": "tool", "source": "plugin", "source_id": "plugin_alpha", "items": ["shared_search"]}]
+    # Request the SECOND registration (plugin_beta) so a resolver ignoring source_id would fail.
+    selection = [{"kind": "tool", "source": "plugin", "source_id": "plugin_beta", "items": ["shared_search"]}]
     child_ts = build_child_toolset(
         ctx, selection=selection, event=event, umo="u:1", agent_name="butler", memory_agent_names=None
     )
     picked = child_ts.get_tool("shared_search")
-    assert picked is first_tool
-    assert picked.description == "from alpha"
+    assert picked is second_tool
+    assert picked.description == "from beta"
+
+
+def test_plugin_named_send_message_kept_and_legacy_builtin_resolved_when_runtime_none(monkeypatch):
+    # A plugin tool named "send_message" must not be confused with AstrBot native delegation.
+    plugin_send = compat.FunctionTool(
+        name="send_message",
+        description="plugin mailer",
+        parameters={},
+        handler_module_path="data.plugins.custom_mailer.main",
+    )
+    native_spawn = compat.FunctionTool(
+        name="spawn_agent",
+        description="native delegation",
+        parameters={},
+        handler_module_path="astrbot.core.astr_agent_runtime.tools.subagent",
+    )
+    builtin_file = compat.FunctionTool(
+        name="astrbot_file_read_tool",
+        description="builtin reader",
+        parameters={},
+        handler_module_path="astrbot.core.tools.computer_tools",
+    )
+    report_tool = compat.FunctionTool(name="maid_report", description="", parameters={})
+
+    class _LegacyMgr:
+        def __init__(self):
+            self.func_list = [plugin_send, native_spawn, report_tool]
+
+        def get_full_tool_set(self):
+            return compat.ToolSet(list(self.func_list))
+
+        def iter_builtin_tools(self):
+            return [builtin_file]
+
+        def get_func(self, name):
+            return next((t for t in self.func_list if t.name == name), None)
+
+    monkeypatch.setattr(compat, "_import_attr", lambda *_a, **_kw: None)
+    mgr = _LegacyMgr()
+    ctx = SimpleNamespace(
+        get_llm_tool_manager=lambda: mgr,
+        get_config=lambda umo=None: {"provider_settings": {"computer_use_runtime": "none"}},
+    )
+    event = SimpleNamespace(
+        plugins_name=None,
+        platform_meta=SimpleNamespace(support_proactive_message=False),
+    )
+    child_ts = build_child_toolset(
+        ctx,
+        selection=["send_message", "spawn_agent", "astrbot_file_read_tool"],
+        event=event,
+        umo="u:1",
+        agent_name="butler",
+        memory_agent_names=None,
+    )
+    assert child_ts.get_tool("send_message") is plugin_send
+    assert child_ts.get_tool("spawn_agent") is None
+    assert child_ts.get_tool("astrbot_file_read_tool") is builtin_file
 
 
 def test_whitelist_menu_keeps_saved_registered_and_native_tools():
@@ -1291,7 +1479,16 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         assert ctx.agent.run_turn.await_count == 1
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-cached",)).fetchone() is not None
 
-        # Simulated process restart (cache cleared) reruns turn and STILL skips already-accepted msg-1
+        # Simulated process restart (cache cleared) reruns turn with REVERSED outputs:
+        # receipt matching by content fingerprint still sends msg-2 once and never resends msg-1.
+        class _FakeRunReversedOutputs:
+            async def events(self):
+                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-2"))
+                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-1"))
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
         sent_rerun: list = []
         fail_rerun = {"should_fail": True}
 
@@ -1302,7 +1499,8 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
             sent_rerun.append(chain)
             return True
 
-        ctx.agent.run_turn = AsyncMock(side_effect=lambda **kw: _FakeRunTwoOutputs())
+        run_seq = iter([_FakeRunTwoOutputs(), _FakeRunReversedOutputs()])
+        ctx.agent.run_turn = AsyncMock(side_effect=lambda **kw: next(run_seq))
         ctx.send_message = AsyncMock(side_effect=_flaky_send_rerun)
         with pytest.raises(RuntimeError, match="未投递"):
             await plugin._relay_report(task, report, "result", "key-partial-rerun")
@@ -1312,6 +1510,42 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         assert sent_rerun == ["CHAIN:msg-1", "CHAIN:msg-2"]
         assert ctx.agent.run_turn.await_count == 2
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-rerun",)).fetchone() is not None
+
+        # (f2) Host-skipped relay (reason="skipped") is intentional non-delivery, not retried as failure
+        class _FakeRunSkipped:
+            async def events(self):
+                if False:
+                    yield None
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="skipped")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunSkipped())
+        assert await plugin._relay_report(task, report, "result", "key-host-skipped") is False
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-host-skipped",)).fetchone() is not None
+
+        # (f3) Receipt-write failure after platform acceptance does not resend on same-process retry
+        sent_db_fail: list = []
+        orig_record_output = plugin._record_output_receipt
+        db_fail_once = {"boom": True}
+
+        def _flaky_record_output(sha_receipt):
+            if db_fail_once["boom"]:
+                db_fail_once["boom"] = False
+                raise RuntimeError("sqlite busy")
+            return orig_record_output(sha_receipt)
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunTwoOutputs())
+        ctx.send_message = AsyncMock(side_effect=lambda umo, chain: sent_db_fail.append(chain) or True)
+        plugin._record_output_receipt = _flaky_record_output
+        try:
+            with pytest.raises(RuntimeError, match="sqlite busy"):
+                await plugin._relay_report(task, report, "result", "key-receipt-db-fail")
+            assert sent_db_fail == ["CHAIN:msg-1"]
+            assert await plugin._relay_report(task, report, "result", "key-receipt-db-fail") is True
+            assert sent_db_fail == ["CHAIN:msg-1", "CHAIN:msg-2"]
+        finally:
+            plugin._record_output_receipt = orig_record_output
 
         # (g) Reset invalidating epoch during conversation lookup (same cid) or mid-delivery blocks send
         active_epochs = {1}

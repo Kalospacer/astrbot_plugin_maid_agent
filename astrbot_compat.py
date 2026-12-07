@@ -599,13 +599,21 @@ def _is_migrated_legacy_worker(entry: Any) -> bool:
         return False
 
 
+class WorkerNotFoundError(ValueError):
+    """Raised when no configured worker matches the requested name."""
+
+
+class WorkerConfigError(ValueError):
+    """Raised when a matched worker has ambiguous or invalid configuration."""
+
+
 def _select_named_record(
     records: list[tuple[str, Any]],
     target_name: str,
 ) -> Any | None:
     """Prefer exact-name matches; fall back to case-insensitive only when unique.
 
-    Raises ``ValueError`` if duplicate exact names or ambiguous case-only matches exist.
+    Raises ``WorkerConfigError`` if duplicate exact names or ambiguous case-only matches exist.
     """
     target = target_name.strip()
     if not target:
@@ -614,40 +622,47 @@ def _select_named_record(
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
-        raise ValueError(f"存在多个同名管家配置: {target}，请在 AstrBot 中修改名称以消除歧义")
+        raise WorkerConfigError(f"存在多个同名管家配置: {target}，请在 AstrBot 中修改名称以消除歧义")
 
     folded = target.casefold()
     ci_matches = [record for name, record in records if name.casefold() == folded]
     if len(ci_matches) == 1:
         return ci_matches[0]
     if len(ci_matches) > 1:
-        raise ValueError(
+        raise WorkerConfigError(
             f"管家名称 {target} 匹配到多个仅大小写不同的配置，请使用精确名称或消除重名歧义"
         )
     return None
 
 
+def _unique_exact_names(raw_names: list[str]) -> list[str]:
+    """Return sorted names that resolve unambiguously by exact match."""
+    counts: dict[str, int] = {}
+    for name in raw_names:
+        counts[name] = counts.get(name, 0) + 1
+    return sorted(name for name, count in counts.items() if count == 1)
+
+
 async def list_worker_names(context: Any) -> list[str]:
-    """List enabled worker names across AstrBot 4.30 ``AgentConfigStore`` and 4.29 handoffs."""
+    """List unambiguously selectable enabled worker names across 4.30 and 4.29."""
     store = get_agent_config_store(context)
     if store is not None:
         entries = await store.list()
-        return sorted(
-            {
-                str(entry.name)
-                for entry in entries
-                if getattr(entry, "runtime", "") == "astrbot"
-                and getattr(entry, "enabled", False)
-                and str(getattr(entry, "name", "") or "").strip()
-            }
-        )
+        raw_names = [
+            str(getattr(entry, "name", "") or "").strip()
+            for entry in entries
+            if getattr(entry, "runtime", "") == "astrbot"
+            and getattr(entry, "enabled", False)
+            and str(getattr(entry, "name", "") or "").strip()
+        ]
+        return _unique_exact_names(raw_names)
 
-    names: set[str] = set()
-    for handoff in _list_legacy_handoffs(context):
-        name = str(getattr(getattr(handoff, "agent", None), "name", "") or "").strip()
-        if name:
-            names.add(name)
-    return sorted(names)
+    raw_names = [
+        str(getattr(getattr(handoff, "agent", None), "name", "") or "").strip()
+        for handoff in _list_legacy_handoffs(context)
+        if str(getattr(getattr(handoff, "agent", None), "name", "") or "").strip()
+    ]
+    return _unique_exact_names(raw_names)
 
 
 async def ensure_default_worker(
@@ -704,16 +719,23 @@ async def ensure_default_worker(
             latest_raw = cfg.get("subagent_orchestrator")
             if isinstance(latest_raw, dict) and latest_raw.get("agents"):
                 return False
+            def _restore_legacy_cfg() -> None:
+                if had_key:
+                    cfg["subagent_orchestrator"] = previous_orch
+                else:
+                    cfg.pop("subagent_orchestrator", None)
+
             cfg["subagent_orchestrator"] = new_orch
-            cfg.save_config()
+            try:
+                cfg.save_config()
+            except BaseException:
+                _restore_legacy_cfg()
+                raise
             try:
                 await orchestrator.reload_from_config(new_orch)
-            except Exception:
+            except BaseException:
                 try:
-                    if had_key:
-                        cfg["subagent_orchestrator"] = previous_orch
-                    else:
-                        cfg.pop("subagent_orchestrator", None)
+                    _restore_legacy_cfg()
                     cfg.save_config()
                 except Exception as rollback_exc:  # noqa: BLE001
                     _failed_legacy_reload_ids.add(orch_id)
@@ -762,7 +784,7 @@ def _resolve_legacy_worker(
             )
 
     if selected is None:
-        raise ValueError(f"未找到可用的子 agent: {agent_name}")
+        raise WorkerNotFoundError(f"未找到可用的子 agent: {agent_name}")
 
     agent = selected.agent
     resolved_name = str(getattr(agent, "name", None) or agent_name)
@@ -814,7 +836,7 @@ async def resolve_worker(
                 selected.name,
             )
     if selected is None:
-        raise ValueError(f"未找到可用的子 agent: {agent_name}")
+        raise WorkerNotFoundError(f"未找到可用的子 agent: {agent_name}")
 
     entry_cfg = getattr(selected, "config", None) or {}
     persona = entry_cfg.get("persona") if isinstance(entry_cfg.get("persona"), dict) else {}
@@ -827,7 +849,7 @@ async def resolve_worker(
         getter = getattr(persona_mgr, "get_persona_v3_by_id", None)
         profile = getter(persona_id) if callable(getter) else None
         if profile is None:
-            raise ValueError(f"管家的人格不存在: {persona_id}")
+            raise WorkerConfigError(f"管家的人格不存在: {persona_id}")
 
     if profile is not None:
         tools = profile.get("tools")
@@ -836,7 +858,7 @@ async def resolve_worker(
     elif _is_migrated_legacy_worker(selected):
         # Fail-closed for migrated 4.29->4.30 records whose inline tools were dropped
         # by AstrBot's migrator and which have no linked persona yet.
-        raise ValueError(
+        raise WorkerConfigError(
             f"管家 {selected.name} 没有可验证的工具配置，请在 AstrBot 关联管家人格"
         )
     else:
@@ -992,6 +1014,10 @@ def resolve_selected_tools(
 
     selected: dict[str, Any] = {}
     rt_map = runtime_tools or {}
+    builtin_by_name: dict[str, Any] = {}
+    for builtin_tool in list_legacy_builtin_tools(tool_mgr):
+        if getattr(builtin_tool, "active", True):
+            builtin_by_name.setdefault(builtin_tool.name, builtin_tool)
     for item in selection:
         if isinstance(item, FunctionTool):
             matched = _find_candidate_tool(item, candidates, tool_ref_fn=tool_ref_fn)
@@ -1006,6 +1032,8 @@ def resolve_selected_tools(
             cand = rt_map.get(name)
             if cand is not None and getattr(cand, "active", True):
                 found = cand
+        if found is None:
+            found = builtin_by_name.get(name)
         if found is not None:
             selected[found.name] = found
     return list(selected.values())

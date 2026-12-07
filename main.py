@@ -11,7 +11,7 @@ import hashlib
 import json
 import time
 from contextlib import asynccontextmanager
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any
@@ -126,8 +126,14 @@ def _relay_output_fingerprint(item: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
-def _relay_output_receipt_ids(key: str, index: int, fingerprint: str, occurrence: int) -> tuple[str, str]:
-    return f"{key}:idx:{index}", f"{key}:sha:{fingerprint}:{occurrence}"
+@dataclass
+class _PendingRelayBatch:
+    items: list[Any]
+    accepted: set[str] = field(default_factory=set)
+
+
+def _relay_output_receipt_id(key: str, fingerprint: str, occurrence: int) -> str:
+    return f"{key}:sha:{fingerprint}:{occurrence}"
 
 _SETTINGS_SCHEMA_CACHE: dict | None = None
 
@@ -830,6 +836,7 @@ class MaidAgent(Star):
             None,
         )
         if report is None or not self.registry.epoch_active(task["umo"], task["epoch"]):
+            self._record_receipt(key)
             return
         driver = self.registry.driver(task["sessionId"])
         try:
@@ -863,7 +870,7 @@ class MaidAgent(Star):
             return await self._relay_report_v430(task, report, kind, key)
         return await self._relay_report_v429(task, report, kind, key)
 
-    def _pending_relay_cache(self) -> dict[str, list[Any]]:
+    def _pending_relay_cache(self) -> dict[str, _PendingRelayBatch]:
         cache = getattr(self, "_relay_pending_outputs", None)
         if cache is None:
             cache = {}
@@ -884,10 +891,9 @@ class MaidAgent(Star):
     def _has_receipt(self, receipt_id: str) -> bool:
         return self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (receipt_id,)).fetchone() is not None
 
-    def _record_output_receipt(self, idx_receipt: str, sha_receipt: str) -> None:
+    def _record_output_receipt(self, sha_receipt: str) -> None:
         now = c.now_ms()
         with self.db.transaction():
-            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (idx_receipt, now))
             self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (sha_receipt, now))
 
     async def _relay_report_v430(self, task: dict, report: dict, kind: str, key: str) -> bool:
@@ -905,8 +911,8 @@ class MaidAgent(Star):
             return False
 
         pending_cache = self._pending_relay_cache()
-        deliver = pending_cache.get(key)
-        if deliver is None:
+        batch = pending_cache.get(key)
+        if batch is None:
             instruction = (
                 "请用自己的口吻把管家的问题转达给用户。"
                 if kind == "question"
@@ -955,6 +961,9 @@ class MaidAgent(Star):
                 raise RuntimeError(f"管家转述主会话执行失败: {err_msg}")
             if result.status != TurnStatus.COMPLETED:
                 return False
+            if str(getattr(result, "reason", "") or "").strip().lower() == "skipped":
+                self._record_receipt(key)
+                return False
 
             if await _is_stale():
                 self._record_receipt(key)
@@ -965,7 +974,8 @@ class MaidAgent(Star):
             deliver = [item for item in outputs if item.source == "tool"] or outputs
             if not deliver:
                 raise RuntimeError("管家转述主会话未产生可投递到原会话的输出")
-            pending_cache[key] = deliver
+            batch = _PendingRelayBatch(items=deliver)
+            pending_cache[key] = batch
 
         from .harness.events_shim import ScopedContext
 
@@ -975,12 +985,16 @@ class MaidAgent(Star):
         guarded_ctx = ScopedContext(self.context, _delivery_allowed)
         delivered_any = False
         seen_fingerprints: dict[str, int] = {}
-        for index, item in enumerate(deliver):
+        for item in batch.items:
             fingerprint = _relay_output_fingerprint(item)
             occ = seen_fingerprints.get(fingerprint, 0)
             seen_fingerprints[fingerprint] = occ + 1
-            idx_receipt, sha_receipt = _relay_output_receipt_ids(key, index, fingerprint, occ)
-            if self._has_receipt(idx_receipt) or self._has_receipt(sha_receipt):
+            sha_receipt = _relay_output_receipt_id(key, fingerprint, occ)
+            if self._has_receipt(sha_receipt):
+                delivered_any = True
+                continue
+            if sha_receipt in batch.accepted:
+                self._record_output_receipt(sha_receipt)
                 delivered_any = True
                 continue
             async with self._chat_delivery_lock(umo):
@@ -993,7 +1007,8 @@ class MaidAgent(Star):
                         self._record_receipt(key)
                         return delivered_any
                     raise RuntimeError("管家转述未投递到原会话")
-                self._record_output_receipt(idx_receipt, sha_receipt)
+                batch.accepted.add(sha_receipt)
+                self._record_output_receipt(sha_receipt)
                 delivered_any = True
         self._record_receipt(key)
         return delivered_any
@@ -1139,7 +1154,6 @@ class MaidAgent(Star):
             active_event_registry.unregister(cron_event)
 
     def _record_receipt(self, key: str) -> None:
-        self._pending_relay_cache().pop(key, None)
         escaped = _escape_sql_like(key)
         with self.db.transaction():
             self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
@@ -1147,6 +1161,7 @@ class MaidAgent(Star):
                 "DELETE FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
                 (f"{escaped}:idx:%", f"{escaped}:sha:%"),
             )
+        self._pending_relay_cache().pop(key, None)
 
     @filter.llm_tool(name=MAID_SEND_MESSAGE_TOOL_NAME)
     async def maid_send_message(

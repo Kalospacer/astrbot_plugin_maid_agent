@@ -213,7 +213,6 @@ class ApiProxy:
         session_id = str(payload.get("sessionId") or "")
         log = self._require_session(session_id)
         meta = log.load_meta()
-        override = str(meta.get("providerId") or "").strip()
 
         handoff_provider = ""
         driver = self.registry.drivers.get(session_id)
@@ -226,12 +225,18 @@ class ApiProxy:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[maid] 解析会话 agent 失败: session=%s agent=%s err=%s", session_id[:8], agent_name, exc)
 
+        # Re-read meta after awaiting worker resolution so a concurrent session_select_model
+        # override is never shadowed by a pre-await snapshot.
+        meta = log.load_meta()
+        override = str(meta.get("providerId") or "").strip()
         umo = str(meta.get("umo") or DASHBOARD_UMO)
-        effective = (
-            override
-            or handoff_provider
-            or await self.registry.context.get_current_chat_provider_id(umo)
+        default_provider = (
+            ""
+            if (override or handoff_provider)
+            else await self.registry.context.get_current_chat_provider_id(umo)
         )
+        override = str(log.load_meta().get("providerId") or "").strip()
+        effective = override or handoff_provider or default_provider
         providers = []
         current_model = ""
         for provider in self.registry.context.get_all_providers():
@@ -530,8 +535,9 @@ class ApiProxy:
                 f"未知的 agent 组合: {preset}",
                 {"agentPreset": preset, "available": [e["id"] for e in entries]},
             )
-        # Recheck after awaiting store.list() so a concurrent session_prompt cannot
-        # start the first turn while presets were being enumerated.
+        # Recheck that the session still exists and remains unlocked after awaiting
+        # store.list(), so concurrent session_delete / session_prompt cannot race.
+        log = self._require_session(session_id)
         _ensure_session_unlocked()
         log.update_meta(agentName=preset)
         header = log.load_header() or {}

@@ -1793,13 +1793,34 @@ async def test_on_main_llm_request_v430_maid_notification_hook(tmp_path):
             get_extra=lambda key, default=None: {"maid_notification": note} if key == "agent_metadata" else default,
             stop_event=lambda: stopped.__setitem__("value", True),
         )
-        req = SimpleNamespace(contexts=[], extra_user_content_parts=[], func_tool=None)
+        plugin.maid_mode_config = MaidModeConfig(hide_native_tools=False)
+        req_tools = compat.ToolSet(
+            [
+                compat.FunctionTool(name="maid_agent", description="", parameters={}),
+                compat.FunctionTool(name="maid_report", description="", parameters={}),
+                compat.FunctionTool(name="web_search", description="", parameters={}),
+                compat.FunctionTool(name="send_message_to_user", description="", parameters={}),
+            ]
+        )
+        req = SimpleNamespace(
+            contexts=[],
+            extra_user_content_parts=[],
+            func_tool=req_tools,
+            system_prompt="base-persona",
+        )
 
         await plugin._on_main_llm_request(event, req)
         assert stopped["value"] is False
         assert req.contexts == [{"role": "assistant", "content": "[管家任务通知] ok"}]
         assert len(req.extra_user_content_parts) == 1
-        assert [t.name for t in req.func_tool.tools] == ["send_message_to_user"]
+        # Keep req.func_tool intact (same policy as normal turns) instead of replacing with [send_tool]
+        assert req.func_tool is req_tools
+        assert [t.name for t in req.func_tool.tools] == [
+            "maid_agent",
+            "web_search",
+            "send_message_to_user",
+        ]
+        assert req.system_prompt == "base-persona"
 
         # Stale epoch stops the relay event
         active_epochs.clear()

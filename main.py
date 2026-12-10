@@ -25,7 +25,6 @@ from astrbot.api.event import filter
 from astrbot.api.star import Star, StarTools
 
 from .astrbot_compat import (
-    ToolSet,
     deserialize_relay_content,
     get_builtin_tool,
     get_computer_use_runtime,
@@ -92,6 +91,10 @@ __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
 RELAY_TURN_TIMEOUT_S = 180.0
 RELAY_CANCEL_TIMEOUT_S = 5.0
+_RELAY_NO_EXTRA_TOOLS_HINT = (
+    "本轮仅用于向用户转述上述管家通知，不要调用与转述无关的其他工具或重新派发任务；"
+    "直接用正文回复即可，仅在需要附带媒体文件时才调用 send_message_to_user。"
+)
 
 
 def _relay_monotonic() -> float:
@@ -812,6 +815,7 @@ class MaidAgent(Star):
         配置实时读取：改配置后下一次请求立即生效，无需重启。
         """
         note = get_maid_notification(_event)
+        is_relay = note is not None
         if note is not None:
             curr_cid = await self.context.conversation_manager.get_curr_conversation_id(
                 _event.unified_msg_origin
@@ -827,22 +831,20 @@ class MaidAgent(Star):
             req.contexts.append({"role": "assistant", "content": note["summary"]})
             if req.extra_user_content_parts is None:
                 req.extra_user_content_parts = []
-            req.extra_user_content_parts.append(make_temp_text_part(note["instruction"]))
-            tool_mgr = (
-                self.context.get_llm_tool_manager()
-                if hasattr(self.context, "get_llm_tool_manager")
-                else None
-            )
-            send_tool = (
-                get_send_message_tool(tool_mgr=tool_mgr)
-                if getattr(getattr(_event, "platform_meta", None), "support_proactive_message", False)
-                else None
-            )
-            req.func_tool = ToolSet([send_tool] if send_tool is not None else [])
-            return
-        self._sync_config_from_store()
-        self._refresh_tool_whitelist_schema_options(req.func_tool)
+            relay_instruction = str(note.get("instruction") or "").strip()
+            if _RELAY_NO_EXTRA_TOOLS_HINT not in relay_instruction:
+                relay_instruction = (
+                    f"{relay_instruction}\n{_RELAY_NO_EXTRA_TOOLS_HINT}"
+                    if relay_instruction
+                    else _RELAY_NO_EXTRA_TOOLS_HINT
+                )
+            req.extra_user_content_parts.append(make_temp_text_part(relay_instruction))
+        if not is_relay:
+            self._sync_config_from_store()
+            self._refresh_tool_whitelist_schema_options(req.func_tool)
         cfg = self.maid_mode_config
+        # 转述轮次保持与常规回合一致的 req.func_tool 与 req.system_prompt，
+        # 不替换为单工具 ToolSet，通过用户侧临时提示约束行为以保护主对话 KV-Cache。
         if req.func_tool is not None:
             apply_main_tool_policy(
                 req.func_tool,
@@ -850,13 +852,23 @@ class MaidAgent(Star):
                 hide_transfer_tools=cfg.hide_transfer_tools,
                 native_tool_whitelist=cfg.native_tool_whitelist,
             )
-        if req.func_tool is not None and any(
-            req.func_tool.get_tool(name) is not None
-            for name in (MAID_AGENT_TOOL_NAME, MAID_SEND_MESSAGE_TOOL_NAME)
+        if (
+            self._has_enabled_dispatch_rules()
+            and req.func_tool is not None
+            and any(
+                req.func_tool.get_tool(name) is not None
+                for name in (MAID_AGENT_TOOL_NAME, MAID_SEND_MESSAGE_TOOL_NAME)
+            )
         ):
-            req.system_prompt = f"{req.system_prompt or ''}\n\n{self._dispatch_guide()}".strip()
+            req.system_prompt = (
+                f"{getattr(req, 'system_prompt', '') or ''}\n\n{self._dispatch_guide()}"
+            ).strip()
         if cfg.log_raw_llm_io:
             dump_raw_llm_request(req, source="main")
+
+    def _has_enabled_dispatch_rules(self) -> bool:
+        """是否存在至少一条已启用的派发规则。"""
+        return any(rule.enabled for rule in self.maid_mode_config.dispatch_rules)
 
     def _dispatch_guide(self) -> str:
         """每次派发使用的评估说明，附上启用的规则（对应 superagent prompts/admission.md）。"""
@@ -1399,16 +1411,10 @@ class MaidAgent(Star):
                 )
                 req.prompt = (
                     f"{lead}直接把转述写成正文回复即可，正文会自动送达用户；"
+                    "不要调用与转述无关的其他工具或重新派发任务，"
                     "仅在需要附带媒体文件时才调用 send_message_to_user。\n\n"
                     f"{summary}"
                 )
-                req.func_tool = ToolSet()
-                send_tool = get_builtin_tool(
-                    SendMessageToUserTool,
-                    tool_mgr=ctx.get_llm_tool_manager(),
-                )
-                if send_tool is not None:
-                    req.func_tool.add_tool(send_tool)
                 from .toolset_adapter import _load_provider_settings, load_execution_settings
 
                 settings = load_execution_settings(ctx, umo)
@@ -1423,10 +1429,31 @@ class MaidAgent(Star):
                 result_build = await build_main_agent(event=cron_event, plugin_context=ctx, config=config, req=req)
                 if result_build is None:
                     return False
-                # build_main_agent 会把人格工具集并进来，管家专用工具要再剔除一次。
-                if result_build.provider_request.func_tool is not None:
+                # 沿用主会话一致的工具集顺序与过滤策略，不预置单工具 ToolSet 以保护 KV-Cache。
+                relay_req = result_build.provider_request
+                if relay_req.func_tool is not None:
+                    cfg = self.maid_mode_config
+                    apply_main_tool_policy(
+                        relay_req.func_tool,
+                        hide_native_tools=cfg.hide_native_tools,
+                        hide_transfer_tools=cfg.hide_transfer_tools,
+                        native_tool_whitelist=cfg.native_tool_whitelist,
+                    )
                     for name in MAID_WORKER_ONLY_TOOL_NAMES:
-                        result_build.provider_request.func_tool.remove_tool(name)
+                        relay_req.func_tool.remove_tool(name)
+                    send_tool = get_builtin_tool(
+                        SendMessageToUserTool,
+                        tool_mgr=ctx.get_llm_tool_manager(),
+                    )
+                    if (
+                        send_tool is not None
+                        and relay_req.func_tool.get_tool(send_tool.name) is None
+                        and (
+                            not cfg.hide_native_tools
+                            or send_tool.name in cfg.native_tool_whitelist
+                        )
+                    ):
+                        relay_req.func_tool.add_tool(send_tool)
                 runner = result_build.agent_runner
                 runner_holder["runner"] = runner
                 if cancelled["value"]:

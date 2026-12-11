@@ -44,7 +44,13 @@ CREATE TABLE effects (
     UNIQUE (kind, key)
 );
 CREATE TABLE receipts (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS relay_batches (key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
 """
+
+_RELAY_BATCHES_DDL = (
+    "CREATE TABLE IF NOT EXISTS relay_batches "
+    "(key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL)"
+)
 
 
 def dump(value: Any) -> str:
@@ -99,6 +105,8 @@ class Database:
         elif version != SCHEMA_VERSION:
             self.close()
             raise RuntimeError(f"数据库 schema 版本 {version} 不受支持（需要 {SCHEMA_VERSION}）: {path}")
+        else:
+            self.connection.execute(_RELAY_BATCHES_DDL)
 
     def execute(self, sql: str, params: tuple | list = ()) -> sqlite3.Cursor:
         """执行一条语句；不在事务里时立即提交。"""

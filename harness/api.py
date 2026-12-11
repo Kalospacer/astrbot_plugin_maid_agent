@@ -515,6 +515,12 @@ class ApiProxy:
         return {"presets": await self._preset_entries(), "authorable": False, "hasDocument": False}
 
     async def preset_select(self, payload: dict) -> dict:
+        from ..astrbot_compat import (
+            WorkerConfigError,
+            WorkerNotFoundError,
+            resolve_worker,
+        )
+
         session_id = str(payload.get("sessionId") or "")
         preset = str(payload.get("agentPreset") or "")
         log = self._require_session(session_id)
@@ -535,8 +541,32 @@ class ApiProxy:
                 f"未知的 agent 组合: {preset}",
                 {"agentPreset": preset, "available": [e["id"] for e in entries]},
             )
+        try:
+            _, resolved_name = await resolve_worker(
+                self.registry.context,
+                preset,
+                fallback_agent_name=None,
+            )
+        except WorkerNotFoundError as exc:
+            raise RpcError(
+                "agent-preset-not-found",
+                str(exc),
+                {"agentPreset": preset, "available": [e["id"] for e in entries]},
+            ) from exc
+        except WorkerConfigError as exc:
+            raise RpcError(
+                "agent-preset-invalid",
+                str(exc),
+                {"sessionId": session_id, "agentPreset": preset},
+            ) from exc
+        if resolved_name.strip() != preset.strip():
+            raise RpcError(
+                "agent-preset-not-found",
+                f"未知的 agent 组合: {preset}",
+                {"agentPreset": preset, "available": [e["id"] for e in entries]},
+            )
         # Recheck that the session still exists and remains unlocked after awaiting
-        # store.list(), so concurrent session_delete / session_prompt cannot race.
+        # store.list() / resolve_worker(), so concurrent session_delete / session_prompt cannot race.
         log = self._require_session(session_id)
         _ensure_session_unlocked()
         log.update_meta(agentName=preset)

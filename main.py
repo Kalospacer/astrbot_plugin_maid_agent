@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import json
 import time
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from inspect import isawaitable
@@ -25,6 +26,7 @@ from astrbot.api.star import Star, StarTools
 
 from .astrbot_compat import (
     ToolSet,
+    deserialize_relay_content,
     get_builtin_tool,
     get_computer_use_runtime,
     get_maid_notification,
@@ -35,6 +37,7 @@ from .astrbot_compat import (
     make_temp_text_part,
     resolve_agent_turn_api,
     resolve_legacy_relay_api,
+    serialize_relay_content,
 )
 from .config import (
     ConfigValidationError,
@@ -88,6 +91,7 @@ from .toolset_adapter import _get_runtime_computer_tools, apply_main_tool_policy
 __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
 RELAY_TURN_TIMEOUT_S = 180.0
+RELAY_CANCEL_TIMEOUT_S = 5.0
 
 
 def _escape_sql_like(value: str) -> str:
@@ -126,9 +130,16 @@ def _relay_output_fingerprint(item: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+@dataclass(frozen=True)
+class _PendingRelayItem:
+    item_id: str
+    source: str
+    content: Any
+
+
 @dataclass
 class _PendingRelayBatch:
-    items: list[Any]
+    items: list[_PendingRelayItem]
     accepted: set[str] = field(default_factory=set)
 
 
@@ -877,6 +888,113 @@ class MaidAgent(Star):
             self._relay_pending_outputs = cache
         return cache
 
+    def _relay_cleanup_tasks(self) -> dict[str, tuple[str, asyncio.Task]]:
+        cleanups = getattr(self, "_relay_cleanups", None)
+        if cleanups is None:
+            cleanups = {}
+            self._relay_cleanups = cleanups
+        return cleanups
+
+    def _find_unsettled_relay_cleanup(self, key: str, umo: str) -> asyncio.Task | None:
+        cleanups = self._relay_cleanup_tasks()
+        finished_keys: list[str] = []
+        matched: asyncio.Task | None = None
+        for entry_key, (entry_umo, task) in cleanups.items():
+            if task.done():
+                finished_keys.append(entry_key)
+                continue
+            if matched is None and (entry_key == key or entry_umo == umo):
+                matched = task
+        for entry_key in finished_keys:
+            cleanups.pop(entry_key, None)
+        return matched
+
+    async def _run_bounded_relay_cleanup(
+        self,
+        key: str,
+        umo: str,
+        coro: Awaitable[None],
+        timeout_s: float,
+    ) -> None:
+        cleanups = self._relay_cleanup_tasks()
+        cleanup_task = asyncio.create_task(coro, name=f"maid-relay-cancel-{key[:16]}")
+        cleanups[key] = (umo, cleanup_task)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            entry = cleanups.get(key)
+            if entry is not None and entry[1] is done_task:
+                cleanups.pop(key, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("[maid] 转述取消清理异常: key=%s err=%s", key[:16], exc)
+
+        cleanup_task.add_done_callback(_on_done)
+        if timeout_s > 0:
+            await asyncio.wait({cleanup_task}, timeout=timeout_s)
+        else:
+            await asyncio.sleep(0)
+        if not cleanup_task.done():
+            logger.warning(
+                "[maid] 转述取消清理超过 %.2fs 尚未结束，已保留后台清理所有权: key=%s",
+                timeout_s,
+                key[:16],
+            )
+
+    def _save_relay_batch(self, key: str, batch: _PendingRelayBatch) -> None:
+        encoded_items: list[dict[str, Any]] = []
+        for item in batch.items:
+            content_kind, content_payload = serialize_relay_content(item.content)
+            encoded_items.append(
+                {
+                    "item_id": item.item_id,
+                    "source": item.source,
+                    "content_kind": content_kind,
+                    "content": content_payload,
+                }
+            )
+        serialized = json.dumps({"items": encoded_items}, ensure_ascii=False)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT OR REPLACE INTO relay_batches (key, payload, created_at) VALUES (?, ?, ?)",
+                (key, serialized, c.now_ms()),
+            )
+
+    def _load_relay_batch(self, key: str) -> _PendingRelayBatch | None:
+        row = self.db.execute(
+            "SELECT payload FROM relay_batches WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[0])
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(raw_items, list) or not raw_items:
+                return None
+            items: list[_PendingRelayItem] = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    return None
+                item_id = str(entry.get("item_id") or "").strip()
+                if not item_id:
+                    return None
+                content = deserialize_relay_content(
+                    str(entry.get("content_kind") or ""),
+                    entry.get("content"),
+                )
+                items.append(
+                    _PendingRelayItem(
+                        item_id=item_id,
+                        source=str(entry.get("source") or ""),
+                        content=content,
+                    )
+                )
+            return _PendingRelayBatch(items=items)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[maid] 加载持久化转述批次失败，将回退重跑: key=%s err=%s", key[:16], exc)
+            return None
+
     @asynccontextmanager
     async def _chat_delivery_lock(self, umo: str):
         chats = getattr(self.registry, "chats", None)
@@ -913,25 +1031,87 @@ class MaidAgent(Star):
         pending_cache = self._pending_relay_cache()
         batch = pending_cache.get(key)
         if batch is None:
+            batch = self._load_relay_batch(key)
+            if batch is not None:
+                pending_cache[key] = batch
+        if batch is None:
+            timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
+            cancel_timeout_s = float(
+                getattr(self, "_relay_cancel_timeout_s", RELAY_CANCEL_TIMEOUT_S)
+            )
+            blocking_cleanup = self._find_unsettled_relay_cleanup(key, umo)
+            if blocking_cleanup is not None and not blocking_cleanup.done():
+                wait_budget = min(cancel_timeout_s, max(0.0, timeout_s))
+                if wait_budget > 0:
+                    await asyncio.wait({blocking_cleanup}, timeout=wait_budget)
+                if not blocking_cleanup.done():
+                    raise TimeoutError(
+                        f"上一轮管家转述取消清理尚未完成，暂不重叠发起新转述（key={key[:16]}）"
+                    )
+
             instruction = (
                 "请用自己的口吻把管家的问题转达给用户。"
                 if kind == "question"
                 else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
             )
-            run = await self.context.agent.run_turn(
-                umo=umo,
-                conversation_id=cid,
-                input_message=[PlainInput(text="Output your last task result below.")],
-                metadata={
-                    "maid_notification": {
-                        "epoch": task["epoch"],
-                        "conversation_id": cid,
-                        "summary": self._relay_notice(task, report, kind),
-                        "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
-                    }
-                },
-                send_to_user=False,
-            )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_s
+
+            async def _start_run() -> Any:
+                return await self.context.agent.run_turn(
+                    umo=umo,
+                    conversation_id=cid,
+                    input_message=[PlainInput(text="Output your last task result below.")],
+                    metadata={
+                        "maid_notification": {
+                            "epoch": task["epoch"],
+                            "conversation_id": cid,
+                            "summary": self._relay_notice(task, report, kind),
+                            "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
+                        }
+                    },
+                    send_to_user=False,
+                )
+
+            async def _cleanup_startup(task_to_cancel: asyncio.Task) -> None:
+                if not task_to_cancel.done():
+                    task_to_cancel.cancel()
+                try:
+                    maybe_run = await task_to_cancel
+                except BaseException:
+                    return
+                cancel_fn = getattr(maybe_run, "cancel", None)
+                if callable(cancel_fn):
+                    with contextlib.suppress(Exception):
+                        await cancel_fn()
+
+            async def _cleanup_run(active_run: Any, active_collect: asyncio.Task | None) -> None:
+                if active_collect is not None and not active_collect.done():
+                    active_collect.cancel()
+                cancel_fn = getattr(active_run, "cancel", None)
+                if callable(cancel_fn):
+                    with contextlib.suppress(Exception):
+                        await cancel_fn()
+                if active_collect is not None:
+                    with contextlib.suppress(BaseException):
+                        await active_collect
+
+            start_task = asyncio.create_task(_start_run(), name=f"maid-relay-start-{key[:16]}")
+            try:
+                remaining = max(0.0, deadline - loop.time())
+                done, _ = await asyncio.wait({start_task}, timeout=remaining)
+            except asyncio.CancelledError:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_startup(start_task), cancel_timeout_s
+                )
+                raise
+            if start_task not in done:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_startup(start_task), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            run = start_task.result()
+
             outputs: list[Any] = []
 
             async def _collect_run() -> Any:
@@ -940,17 +1120,27 @@ class MaidAgent(Star):
                         outputs.append(event.payload)
                 return await run.result()
 
-            timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
+            remaining = max(0.0, deadline - loop.time())
+            if remaining <= 0.0:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, None), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+
+            collect_task = asyncio.create_task(_collect_run(), name=f"maid-relay-collect-{key[:16]}")
             try:
-                result = await asyncio.wait_for(_collect_run(), timeout=timeout_s)
-            except asyncio.TimeoutError as exc:
-                with contextlib.suppress(Exception):
-                    await run.cancel()
-                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）") from exc
+                done, _ = await asyncio.wait({collect_task}, timeout=remaining)
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await run.cancel()
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, collect_task), cancel_timeout_s
+                )
                 raise
+            if collect_task not in done:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, collect_task), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            result = collect_task.result()
 
             if result.status == TurnStatus.FAILED:
                 err_info = getattr(result, "error", None)
@@ -974,7 +1164,21 @@ class MaidAgent(Star):
             deliver = [item for item in outputs if item.source == "tool"] or outputs
             if not deliver:
                 raise RuntimeError("管家转述主会话未产生可投递到原会话的输出")
-            batch = _PendingRelayBatch(items=deliver)
+            seen_fingerprints: dict[str, int] = {}
+            batch_items: list[_PendingRelayItem] = []
+            for item in deliver:
+                fingerprint = _relay_output_fingerprint(item)
+                occ = seen_fingerprints.get(fingerprint, 0)
+                seen_fingerprints[fingerprint] = occ + 1
+                batch_items.append(
+                    _PendingRelayItem(
+                        item_id=_relay_output_receipt_id(key, fingerprint, occ),
+                        source=str(getattr(item, "source", "") or ""),
+                        content=getattr(item, "content", None),
+                    )
+                )
+            batch = _PendingRelayBatch(items=batch_items)
+            self._save_relay_batch(key, batch)
             pending_cache[key] = batch
 
         from .harness.events_shim import ScopedContext
@@ -984,17 +1188,13 @@ class MaidAgent(Star):
 
         guarded_ctx = ScopedContext(self.context, _delivery_allowed)
         delivered_any = False
-        seen_fingerprints: dict[str, int] = {}
         for item in batch.items:
-            fingerprint = _relay_output_fingerprint(item)
-            occ = seen_fingerprints.get(fingerprint, 0)
-            seen_fingerprints[fingerprint] = occ + 1
-            sha_receipt = _relay_output_receipt_id(key, fingerprint, occ)
-            if self._has_receipt(sha_receipt):
+            receipt_id = item.item_id
+            if self._has_receipt(receipt_id):
                 delivered_any = True
                 continue
-            if sha_receipt in batch.accepted:
-                self._record_output_receipt(sha_receipt)
+            if receipt_id in batch.accepted:
+                self._record_output_receipt(receipt_id)
                 delivered_any = True
                 continue
             async with self._chat_delivery_lock(umo):
@@ -1007,8 +1207,8 @@ class MaidAgent(Star):
                         self._record_receipt(key)
                         return delivered_any
                     raise RuntimeError("管家转述未投递到原会话")
-                batch.accepted.add(sha_receipt)
-                self._record_output_receipt(sha_receipt)
+                batch.accepted.add(receipt_id)
+                self._record_output_receipt(receipt_id)
                 delivered_any = True
         self._record_receipt(key)
         return delivered_any
@@ -1161,6 +1361,7 @@ class MaidAgent(Star):
                 "DELETE FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
                 (f"{escaped}:idx:%", f"{escaped}:sha:%"),
             )
+            self.db.execute("DELETE FROM relay_batches WHERE key = ?", (key,))
         self._pending_relay_cache().pop(key, None)
 
     @filter.llm_tool(name=MAID_SEND_MESSAGE_TOOL_NAME)

@@ -224,7 +224,15 @@ def build_child_toolset(
     else:
         raw_tools = selection
 
-    full_set = tool_mgr.get_full_tool_set() if tool_mgr is not None else ToolSet()
+    if tool_mgr is None:
+        full_set = ToolSet()
+    elif callable(getattr(tool_mgr, "get_registered_tools", None)):
+        # On AstrBot 4.30+, enumerate permission-guarded registrations before
+        # model-name deduplication so source-qualified selection and session
+        # filtering can still see shadowed same-name tools.
+        full_set = ToolSet(list(tool_mgr.get_registered_tools() or ()))
+    else:
+        full_set = tool_mgr.get_full_tool_set()
     plugin_tools = filter_session_tools(event, full_set)
     candidates: list[FunctionTool] = [
         tool

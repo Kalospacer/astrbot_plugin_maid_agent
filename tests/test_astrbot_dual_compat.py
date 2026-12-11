@@ -901,17 +901,28 @@ def test_resolve_selected_tools_excludes_session_filtered_direct_function_tool(m
     assert [t.name for t in selected_429] == ["allowed_tool"]
 
 
-def test_build_child_toolset_source_qualified_selection_preserves_duplicate_names():
-    """Two active registrations sharing a model name resolve the selected source_id registration."""
+def test_build_child_toolset_source_qualified_selection_preserves_duplicate_names(monkeypatch):
+    """Two active registrations sharing a model name stay distinct until after source-qualified resolution."""
     try:
         from astrbot.core.resource_settings import ResourceRef
+        from astrbot.core.star.star_handler import star_map
     except ModuleNotFoundError as exc:
         if compat._is_missing_module_error(exc, "astrbot.core.resource_settings"):
             pytest.skip("AstrBot <=4.29 无 source-qualified ResourceRef")
         raise
 
-    first_tool = compat.FunctionTool(name="shared_search", description="from alpha", parameters={})
-    second_tool = compat.FunctionTool(name="shared_search", description="from beta", parameters={})
+    first_tool = compat.FunctionTool(
+        name="shared_search",
+        description="from alpha",
+        parameters={},
+        handler_module_path="data.plugins.plugin_alpha.main",
+    )
+    second_tool = compat.FunctionTool(
+        name="shared_search",
+        description="from beta",
+        parameters={},
+        handler_module_path="data.plugins.plugin_beta.main",
+    )
     first_tool.resource_ref = ResourceRef("tool", "plugin", "plugin_alpha", "shared_search")
     second_tool.resource_ref = ResourceRef("tool", "plugin", "plugin_beta", "shared_search")
     report_tool = compat.FunctionTool(name="maid_report", description="", parameters={})
@@ -921,12 +932,22 @@ def test_build_child_toolset_source_qualified_selection_preserves_duplicate_name
             self.func_list = list(funcs)
 
         def get_full_tool_set(self):
-            return compat.ToolSet(list(self.func_list))
+            # Matches AstrBot 4.30 FunctionToolManager.get_full_tool_set():
+            # ToolSet.add_tool overwrites earlier active registrations with the same name.
+            ts = compat.ToolSet()
+            for tool in self.func_list:
+                ts.add_tool(tool)
+            return ts
+
+        def get_registered_tools(self):
+            return list(self.func_list)
 
         def get_func(self, name):
             return next((t for t in self.func_list if t.name == name), None)
 
     mgr = _DupToolMgr([first_tool, second_tool, report_tool])
+    assert mgr.get_full_tool_set().get_tool("shared_search") is second_tool
+
     ctx = SimpleNamespace(
         get_llm_tool_manager=lambda: mgr,
         get_config=lambda umo=None: {"provider_settings": {"computer_use_runtime": "none"}},
@@ -935,14 +956,70 @@ def test_build_child_toolset_source_qualified_selection_preserves_duplicate_name
         plugins_name=None,
         platform_meta=SimpleNamespace(support_proactive_message=False),
     )
-    # Request the SECOND registration (plugin_beta) so a resolver ignoring source_id would fail.
-    selection = [{"kind": "tool", "source": "plugin", "source_id": "plugin_beta", "items": ["shared_search"]}]
+    # Explicitly select the FIRST registration (plugin_alpha), which get_full_tool_set() drops.
+    selection_alpha = [
+        {"kind": "tool", "source": "plugin", "source_id": "plugin_alpha", "items": ["shared_search"]}
+    ]
     child_ts = build_child_toolset(
-        ctx, selection=selection, event=event, umo="u:1", agent_name="butler", memory_agent_names=None
+        ctx, selection=selection_alpha, event=event, umo="u:1", agent_name="butler", memory_agent_names=None
     )
-    picked = child_ts.get_tool("shared_search")
-    assert picked is second_tool
-    assert picked.description == "from beta"
+    picked_alpha = child_ts.get_tool("shared_search")
+    assert picked_alpha is first_tool
+    assert picked_alpha.description == "from alpha"
+
+    # When the last registration (plugin_beta) is disabled for this session, filtering before
+    # model-name deduplication still recovers plugin_alpha's registration.
+    monkeypatch.setitem(
+        star_map,
+        "data.plugins.plugin_alpha.main",
+        SimpleNamespace(name="plugin_alpha", reserved=False),
+    )
+    monkeypatch.setitem(
+        star_map,
+        "data.plugins.plugin_beta.main",
+        SimpleNamespace(name="plugin_beta", reserved=False),
+    )
+    alpha_only_event = SimpleNamespace(
+        plugins_name=["plugin_alpha"],
+        platform_meta=SimpleNamespace(support_proactive_message=False),
+    )
+    recovered_ts = build_child_toolset(
+        ctx,
+        selection=None,
+        event=alpha_only_event,
+        umo="u:1",
+        agent_name="butler",
+        memory_agent_names=None,
+    )
+    assert recovered_ts.get_tool("shared_search") is first_tool
+
+    # Legacy hosts without get_registered_tools() fall back cleanly to get_full_tool_set().
+    class _LegacyFullOnlyMgr:
+        def __init__(self, funcs):
+            self.func_list = list(funcs)
+
+        def get_full_tool_set(self):
+            ts = compat.ToolSet()
+            for tool in self.func_list:
+                ts.add_tool(tool)
+            return ts
+
+        def get_func(self, name):
+            return next((t for t in self.func_list if t.name == name), None)
+
+    legacy_ctx = SimpleNamespace(
+        get_llm_tool_manager=lambda: _LegacyFullOnlyMgr([first_tool, second_tool, report_tool]),
+        get_config=lambda umo=None: {"provider_settings": {"computer_use_runtime": "none"}},
+    )
+    legacy_ts = build_child_toolset(
+        legacy_ctx,
+        selection=["shared_search"],
+        event=event,
+        umo="u:1",
+        agent_name="butler",
+        memory_agent_names=None,
+    )
+    assert legacy_ts.get_tool("shared_search") is second_tool
 
 
 def test_plugin_named_send_message_kept_and_legacy_builtin_resolved_when_runtime_none(monkeypatch):
@@ -1479,12 +1556,12 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         assert ctx.agent.run_turn.await_count == 1
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-cached",)).fetchone() is not None
 
-        # Simulated process restart (cache cleared) reruns turn with REVERSED outputs:
-        # receipt matching by content fingerprint still sends msg-2 once and never resends msg-1.
-        class _FakeRunReversedOutputs:
+        # Simulated process restart (memory cache cleared) loads the persisted relay batch from
+        # SQLite instead of rerunning the model (so a reworded retry can never duplicate msg-1).
+        class _FakeRunRewordedOutputs:
             async def events(self):
-                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-2"))
-                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-1"))
+                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-1-reworded"))
+                yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="msg-2-reworded"))
 
             async def result(self):
                 return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
@@ -1499,17 +1576,25 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
             sent_rerun.append(chain)
             return True
 
-        run_seq = iter([_FakeRunTwoOutputs(), _FakeRunReversedOutputs()])
+        run_seq = iter([_FakeRunTwoOutputs(), _FakeRunRewordedOutputs()])
         ctx.agent.run_turn = AsyncMock(side_effect=lambda **kw: next(run_seq))
         ctx.send_message = AsyncMock(side_effect=_flaky_send_rerun)
         with pytest.raises(RuntimeError, match="未投递"):
             await plugin._relay_report(task, report, "result", "key-partial-rerun")
         assert sent_rerun == ["CHAIN:msg-1"]
+        assert (
+            db.execute("SELECT 1 FROM relay_batches WHERE key = ?", ("key-partial-rerun",)).fetchone()
+            is not None
+        )
         plugin._pending_relay_cache().clear()  # Simulate process restart losing memory cache
         assert await plugin._relay_report(task, report, "result", "key-partial-rerun") is True
         assert sent_rerun == ["CHAIN:msg-1", "CHAIN:msg-2"]
-        assert ctx.agent.run_turn.await_count == 2
+        assert ctx.agent.run_turn.await_count == 1
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-partial-rerun",)).fetchone() is not None
+        assert (
+            db.execute("SELECT 1 FROM relay_batches WHERE key = ?", ("key-partial-rerun",)).fetchone()
+            is None
+        )
 
         # (f2) Host-skipped relay (reason="skipped") is intentional non-delivery, not retried as failure
         class _FakeRunSkipped:
@@ -1718,3 +1803,437 @@ async def test_relay_v429_legacy_path_when_agent_service_absent(tmp_path, monkey
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-429",)).fetchone() is not None
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_preset_select_rejects_unstartable_workers_without_default_fallback(tmp_path):
+    """preset_select validates the exact worker without default fallback and rechecks session after await."""
+    db = Database(tmp_path / "preset_validate.sqlite")
+    store = SessionStore(tmp_path, db)
+    mux = SimpleNamespace(publish=Mock())
+    host = SimpleNamespace(publish=Mock())
+    try:
+        valid_butler = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="butler",
+            config={"persona": {"tools": []}},
+        )
+        valid_research = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="research",
+            config={"persona": {"tools": []}},
+        )
+        migrated_broken = _FakeStoredConfig(
+            config_id=str(uuid5(NAMESPACE_URL, "astrbot:agent-config:migrated_maid")),
+            name="migrated_maid",
+            config={"persona": {"persona_id": ""}},
+        )
+        missing_persona = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="ghost_maid",
+            config={"persona": {"persona_id": "nonexistent_persona"}},
+        )
+        cfg_store = _FakeAgentConfigStore(
+            [valid_butler, valid_research, migrated_broken, missing_persona]
+        )
+        ctx = _v430_context(cfg_store, personas={})
+        registry = DriverRegistry(
+            ctx,
+            store,
+            mux,
+            host,
+            MaidModeConfig(
+                default_agent_name="butler",
+                allowed_agent_names=["butler", "research", "migrated_maid", "ghost_maid"],
+            ),
+        )
+        api = ApiProxy(store=store, registry=registry, config_holder=SimpleNamespace())
+
+        log = store.create_session(meta={"umo": "u:1", "agentName": "butler"})
+        driver = registry.attach(log.session_id)
+        driver.agent_name = "butler"
+
+        # (1) Migrated worker without inline tools or linked persona is rejected before saving.
+        with pytest.raises(RpcError) as migrated_exc:
+            await api.preset_select({"sessionId": log.session_id, "agentPreset": "migrated_maid"})
+        assert migrated_exc.value.code == "agent-preset-invalid"
+        assert "没有可验证的工具配置" in migrated_exc.value.message
+        assert log.load_meta()["agentName"] == "butler"
+        assert driver.agent_name == "butler"
+
+        # (2) Worker referencing a deleted persona is rejected before saving.
+        with pytest.raises(RpcError) as ghost_exc:
+            await api.preset_select({"sessionId": log.session_id, "agentPreset": "ghost_maid"})
+        assert ghost_exc.value.code == "agent-preset-invalid"
+        assert "人格不存在" in ghost_exc.value.message
+        assert log.load_meta()["agentName"] == "butler"
+        assert driver.agent_name == "butler"
+
+        # (3) Worker disappearing between list and validation must NOT silently fall back to default "butler".
+        list_calls = {"n": 0}
+
+        async def _vanishing_list():
+            list_calls["n"] += 1
+            if list_calls["n"] == 1:
+                return [valid_butler, valid_research]
+            return [valid_butler]
+
+        cfg_store.list = _vanishing_list
+        with pytest.raises(RpcError) as vanish_exc:
+            await api.preset_select({"sessionId": log.session_id, "agentPreset": "research"})
+        assert vanish_exc.value.code == "agent-preset-not-found"
+        assert log.load_meta()["agentName"] == "butler"
+
+        # (4) Concurrent turn/start during the second (validation) store.list() await still rejects as locked.
+        val_entered = asyncio.Event()
+        val_release = asyncio.Event()
+        race_calls = {"n": 0}
+
+        async def _pause_on_validation_list():
+            race_calls["n"] += 1
+            if race_calls["n"] == 2:
+                val_entered.set()
+                await val_release.wait()
+            return [valid_butler, valid_research]
+
+        cfg_store.list = _pause_on_validation_list
+        log_race = store.create_session(meta={"umo": "u:2", "agentName": "butler"})
+        select_task = asyncio.create_task(
+            api.preset_select({"sessionId": log_race.session_id, "agentPreset": "research"})
+        )
+        try:
+            await asyncio.wait_for(val_entered.wait(), timeout=2.0)
+            log_race.append("turn/start", {"turn": 1})
+            val_release.set()
+            with pytest.raises(RpcError) as race_exc:
+                await select_task
+            assert race_exc.value.code == "agent-preset-locked"
+            assert log_race.load_meta()["agentName"] == "butler"
+        finally:
+            val_release.set()
+            if not select_task.done():
+                select_task.cancel()
+                await asyncio.gather(select_task, return_exceptions=True)
+
+        # (5) Valid preset remains selectable and updates meta/header/driver.
+        cfg_store.list = AsyncMock(return_value=[valid_butler, valid_research])
+        selected = await api.preset_select({"sessionId": log.session_id, "agentPreset": "research"})
+        assert selected == {"agentPreset": "research"}
+        assert log.load_meta()["agentName"] == "research"
+        assert (log.load_header() or {}).get("agentPreset") == "research"
+        assert driver.agent_name == "research"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_path, monkeypatch):
+    """Relay deadline starts before run_turn(), covers startup+collection, and handles cancel without handle."""
+
+    class _Status:
+        COMPLETED = "completed"
+        FAILED = "failed"
+        CANCELLED = "cancelled"
+
+    monkeypatch.setattr(
+        "astrbot_plugin_maid_agent.main.resolve_agent_turn_api",
+        lambda: (lambda text: {"plain": text}, _Status, lambda content: f"CHAIN:{content}"),
+    )
+    task = {"taskId": "t-start", "umo": "qq:FriendMessage:10", "conversationId": "cid-10", "epoch": 1, "description": "启动超时"}
+    report = {"state": "ready", "summary": "done"}
+
+    # (a) Stalled run_turn() (no handle returned) times out within deadline and cancels startup.
+    startup_cancelled = {"value": False}
+
+    async def _stalled_run_turn(**_kw):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            startup_cancelled["value"] = True
+            raise
+
+    ctx = SimpleNamespace(
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-10")),
+        agent=SimpleNamespace(run_turn=AsyncMock(side_effect=_stalled_run_turn)),
+        send_message=AsyncMock(return_value=True),
+    )
+    plugin, db = _make_relay_plugin(tmp_path, ctx)
+    plugin._relay_turn_timeout_s = 0.06
+    plugin._relay_cancel_timeout_s = 0.05
+    try:
+        t0 = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError, match="超时"):
+            await plugin._relay_report(task, report, "result", "key-startup-timeout")
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert elapsed < 1.0
+        assert startup_cancelled["value"] is True
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-startup-timeout",)).fetchone() is None
+
+        # (b) Shared deadline: slow startup leaves only remaining budget for collection.
+        collect_cancelled = {"value": False}
+
+        class _SlowCollectRun:
+            async def events(self):
+                await asyncio.sleep(5.0)
+                yield  # pragma: no cover
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+            async def cancel(self):
+                collect_cancelled["value"] = True
+
+        async def _slow_startup(**_kw):
+            await asyncio.sleep(0.05)
+            return _SlowCollectRun()
+
+        plugin._relay_turn_timeout_s = 0.08
+        ctx.agent.run_turn = AsyncMock(side_effect=_slow_startup)
+        t1 = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError, match="超时"):
+            await plugin._relay_report(task, report, "result", "key-shared-deadline")
+        elapsed_shared = asyncio.get_running_loop().time() - t1
+        assert elapsed_shared < 0.5
+        assert collect_cancelled["value"] is True
+
+        # (c) Caller cancellation while awaiting run_turn() cancels startup cleanly without a handle.
+        entered_start = asyncio.Event()
+        cancel_seen = {"value": False}
+
+        async def _blocking_start(**_kw):
+            entered_start.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancel_seen["value"] = True
+                raise
+
+        plugin._relay_turn_timeout_s = 10.0
+        ctx.agent.run_turn = AsyncMock(side_effect=_blocking_start)
+        relay_task = asyncio.create_task(
+            plugin._relay_report(task, report, "result", "key-startup-cancel")
+        )
+        await asyncio.wait_for(entered_start.wait(), timeout=2.0)
+        relay_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(relay_task, timeout=1.0)
+        assert cancel_seen["value"] is True
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_v430_bounded_cancel_cleanup_prevents_overlap_and_shutdown_hang(tmp_path, monkeypatch):
+    """Hung run.cancel() is bounded on timeout and shutdown, and blocks overlapping retries until settled."""
+
+    class _Status:
+        COMPLETED = "completed"
+        FAILED = "failed"
+        CANCELLED = "cancelled"
+
+    monkeypatch.setattr(
+        "astrbot_plugin_maid_agent.main.resolve_agent_turn_api",
+        lambda: (lambda text: {"plain": text}, _Status, lambda content: f"CHAIN:{content}"),
+    )
+    task = {"taskId": "t-cancel", "umo": "qq:FriendMessage:11", "conversationId": "cid-11", "epoch": 1, "description": "取消超时"}
+    report = {"state": "ready", "summary": "done"}
+
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    class _HungCancelRun:
+        async def events(self):
+            await asyncio.Event().wait()
+            yield  # pragma: no cover
+
+        async def result(self):
+            return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        async def cancel(self):
+            cancel_started.set()
+            await release_cancel.wait()
+
+    class _QuickSuccessRun:
+        async def events(self):
+            yield SimpleNamespace(
+                type="output.ready",
+                payload=SimpleNamespace(target_umo="qq:FriendMessage:11", source="reply", content="recovered"),
+            )
+
+        async def result(self):
+            return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+    sent: list = []
+    runs = iter([_HungCancelRun(), _QuickSuccessRun()])
+    ctx = SimpleNamespace(
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-11")),
+        agent=SimpleNamespace(run_turn=AsyncMock(side_effect=lambda **_kw: next(runs))),
+        send_message=AsyncMock(side_effect=lambda umo, chain: sent.append((umo, chain)) or True),
+    )
+    plugin, db = _make_relay_plugin(tmp_path, ctx)
+    plugin._relay_turn_timeout_s = 0.05
+    plugin._relay_cancel_timeout_s = 0.04
+    try:
+        # (1) Timeout bounds run.cancel() instead of hanging forever, and retains unsettled cleanup ownership.
+        t0 = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError, match="超时"):
+            await plugin._relay_report(task, report, "result", "key-hung-cancel")
+        assert asyncio.get_running_loop().time() - t0 < 1.0
+        assert cancel_started.is_set()
+        assert ctx.agent.run_turn.await_count == 1
+        assert "key-hung-cancel" in plugin._relay_cleanup_tasks()
+
+        # (2) Retry while cleanup is still unsettled must NOT start an overlapping run_turn().
+        with pytest.raises(TimeoutError, match="尚未完成"):
+            await plugin._relay_report(task, report, "result", "key-hung-cancel")
+        assert ctx.agent.run_turn.await_count == 1
+
+        # (3) Once the hung cleanup settles, the next retry starts cleanly and delivers.
+        release_cancel.set()
+        await asyncio.sleep(0.02)
+        assert await plugin._relay_report(task, report, "result", "key-hung-cancel") is True
+        assert ctx.agent.run_turn.await_count == 2
+        assert sent == [("qq:FriendMessage:11", "CHAIN:recovered")]
+
+        # (4) Shutdown cancellation also bounds hung run.cancel() so caller/EffectQueue.stop() finishes promptly.
+        shutdown_cancel_started = asyncio.Event()
+        shutdown_release = asyncio.Event()
+        collect_entered = asyncio.Event()
+
+        class _ShutdownHungCancelRun:
+            async def events(self):
+                collect_entered.set()
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+            async def cancel(self):
+                shutdown_cancel_started.set()
+                await shutdown_release.wait()
+
+        plugin._relay_turn_timeout_s = 10.0
+        plugin._relay_cancel_timeout_s = 0.04
+        ctx.agent.run_turn = AsyncMock(return_value=_ShutdownHungCancelRun())
+        relay_task = asyncio.create_task(
+            plugin._relay_report(task, report, "result", "key-shutdown-hung")
+        )
+        await asyncio.wait_for(collect_entered.wait(), timeout=2.0)
+        t_stop = asyncio.get_running_loop().time()
+        relay_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(relay_task, timeout=1.0)
+        assert asyncio.get_running_loop().time() - t_stop < 1.0
+        assert shutdown_cancel_started.is_set()
+        assert "key-shutdown-hung" in plugin._relay_cleanup_tasks()
+        shutdown_release.set()
+        await asyncio.sleep(0.02)
+    finally:
+        release_cancel.set()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_v430_persisted_output_components_roundtrip_and_v1_db_upgrade(tmp_path):
+    """Persisted relay batches round-trip real 4.30 OutputComponent tuples across DB reopen and v1 DBs."""
+    try:
+        from astrbot.core.agent.output import ImageOutput, PathMedia, PlainOutput
+        from astrbot.core.agent_output_content import chain_from_content
+    except ModuleNotFoundError as exc:
+        if compat._is_missing_module_error(exc, "astrbot.core.agent.output"):
+            pytest.skip("AstrBot <=4.29 无 OutputComponent 模型")
+        raise
+
+    # Create a legacy schema-v1 SQLite DB without relay_batches and verify Database upgrades it in place.
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v1.sqlite"
+    raw_conn = sqlite3.connect(db_path)
+    raw_conn.executescript(
+        "BEGIN;"
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, header TEXT NOT NULL, meta TEXT NOT NULL);"
+        "CREATE TABLE receipts (id TEXT PRIMARY KEY, at INTEGER NOT NULL);"
+        "PRAGMA user_version = 1;"
+        "COMMIT;"
+    )
+    raw_conn.close()
+
+    _, turn_status, _ = compat.resolve_agent_turn_api()
+    task = {"taskId": "t-rt", "umo": "qq:FriendMessage:12", "conversationId": "cid-12", "epoch": 1, "description": "持久化"}
+    report = {"state": "ready", "summary": "ok"}
+
+    part_a = (PlainOutput(text="第一条更新"),)
+    part_b = (
+        PlainOutput(text="第二条附带图片"),
+        ImageOutput(source=PathMedia(path="/tmp/demo.png")),
+    )
+
+    class _RealComponentsRun:
+        async def events(self):
+            yield SimpleNamespace(
+                type="output.ready",
+                payload=SimpleNamespace(target_umo="qq:FriendMessage:12", source="tool", content=part_a),
+            )
+            yield SimpleNamespace(
+                type="output.ready",
+                payload=SimpleNamespace(target_umo="qq:FriendMessage:12", source="tool", content=part_b),
+            )
+
+        async def result(self):
+            return SimpleNamespace(status=turn_status.COMPLETED, error=None, reason="completed")
+
+    sent_chains: list = []
+
+    async def _fail_second_send(_umo, chain):
+        if len(chain.chain) > 1:
+            return False
+        sent_chains.append(chain)
+        return True
+
+    db1 = Database(db_path)
+    try:
+        ctx1 = SimpleNamespace(
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-12")),
+            agent=SimpleNamespace(run_turn=AsyncMock(return_value=_RealComponentsRun())),
+            send_message=AsyncMock(side_effect=_fail_second_send),
+        )
+        plugin1 = object.__new__(MaidAgent)
+        plugin1.db = db1
+        plugin1.context = ctx1
+        plugin1.maid_mode_config = MaidModeConfig()
+        plugin1.registry = SimpleNamespace(epoch_active=lambda _umo, ep: ep == 1)
+
+        with pytest.raises(RuntimeError, match="未投递"):
+            await plugin1._relay_report(task, report, "result", "key-real-rt")
+        assert len(sent_chains) == 1
+        assert sent_chains[0].get_plain_text() == "第一条更新"
+    finally:
+        db1.close()
+
+    # Full simulated process restart: fresh Database + fresh MaidAgent instance; run_turn must NOT run again.
+    db2 = Database(db_path)
+    try:
+        ctx2 = SimpleNamespace(
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-12")),
+            agent=SimpleNamespace(
+                run_turn=AsyncMock(side_effect=AssertionError("persisted batch must avoid rerunning model"))
+            ),
+            send_message=AsyncMock(side_effect=lambda _umo, chain: sent_chains.append(chain) or True),
+        )
+        plugin2 = object.__new__(MaidAgent)
+        plugin2.db = db2
+        plugin2.context = ctx2
+        plugin2.maid_mode_config = MaidModeConfig()
+        plugin2.registry = SimpleNamespace(epoch_active=lambda _umo, ep: ep == 1)
+
+        assert await plugin2._relay_report(task, report, "result", "key-real-rt") is True
+        ctx2.agent.run_turn.assert_not_called()
+        assert len(sent_chains) == 2
+        expected_chain = chain_from_content(part_b)
+        assert len(sent_chains[1].chain) == len(expected_chain.chain) == 2
+        assert sent_chains[1].get_plain_text() == "第二条附带图片"
+        assert db2.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-real-rt",)).fetchone() is not None
+        assert db2.execute("SELECT 1 FROM relay_batches WHERE key = ?", ("key-real-rt",)).fetchone() is None
+    finally:
+        db2.close()

@@ -25,6 +25,7 @@ import asyncio
 import copy
 import importlib
 import inspect
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -1095,6 +1096,41 @@ def resolve_agent_turn_api() -> tuple[Any, Any, Any]:
     return plain_input, turn_status, chain_from_content
 
 
+def serialize_relay_content(content: Any) -> tuple[str, Any]:
+    """Serialize a 4.30 ``OutputReady.content`` payload for durable relay retries."""
+    output_value_cls = _import_attr(
+        (("astrbot.core.agent.output", "OutputValue"),),
+        required=False,
+    )
+    if (
+        output_value_cls is not None
+        and isinstance(content, (list, tuple))
+        and all(isinstance(part, output_value_cls) for part in content)
+    ):
+        return (
+            "output_components",
+            [part.model_dump(mode="json") for part in content],
+        )
+    # Verify strict JSON round-trip for raw/test payloads (no implicit str coercion).
+    json.dumps(content, ensure_ascii=False)
+    return ("raw_json", content)
+
+
+def deserialize_relay_content(kind: str, payload: Any) -> Any:
+    """Restore a persisted relay output payload back to its runtime representation."""
+    if kind == "output_components":
+        output_component = _import_attr(
+            (("astrbot.core.agent.output", "OutputComponent"),),
+            required=True,
+        )
+        from pydantic import TypeAdapter
+
+        return TypeAdapter(tuple[output_component, ...]).validate_python(payload)
+    if kind == "raw_json":
+        return payload
+    raise ValueError(f"Unsupported persisted relay content kind: {kind!r}")
+
+
 def resolve_legacy_relay_api() -> dict[str, Any]:
     """Lazily resolve AstrBot <=4.29 main-agent relay dependencies."""
     return {
@@ -1146,8 +1182,11 @@ __all__ = [
     "TextDelta",
     "TextPart",
     "ToolSet",
+    "WorkerConfigError",
+    "WorkerNotFoundError",
     "WorkerSpec",
     "create_agent_context",
+    "deserialize_relay_content",
     "ensure_default_worker",
     "extract_stream_delta",
     "filter_session_tools",
@@ -1172,4 +1211,5 @@ __all__ = [
     "resolve_session_plugins_name",
     "resolve_worker",
     "runner_accepts_max_context_tokens",
+    "serialize_relay_content",
 ]

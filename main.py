@@ -700,7 +700,8 @@ class MaidAgent(Star):
 
     def _sync_config_from_store(self) -> None:
         """从 self.config 同步最新配置到 maid_mode_config（兼容用户在 AstrBot 原生插件配置弹窗直接保存）。"""
-        if not isinstance(self.config, dict) or not self.config:
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict) or not raw_cfg:
             return
         try:
             candidate = dict(self.config)
@@ -839,8 +840,8 @@ class MaidAgent(Star):
                     else _RELAY_NO_EXTRA_TOOLS_HINT
                 )
             req.extra_user_content_parts.append(make_temp_text_part(relay_instruction))
+        self._sync_config_from_store()
         if not is_relay:
-            self._sync_config_from_store()
             self._refresh_tool_whitelist_schema_options(req.func_tool)
         cfg = self.maid_mode_config
         # 转述轮次保持与常规回合一致的 req.func_tool 与 req.system_prompt，

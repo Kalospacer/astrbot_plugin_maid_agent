@@ -168,7 +168,7 @@ class ChatRuntime:
             await ensure_default_subagent(self.plugin.context, cfg)
             agent_name = cfg.default_agent_name
             try:
-                self.registry.resolve_handoff(agent_name)
+                await self.registry.resolve_worker(agent_name)
             except ValueError as exc:
                 return self.error(state, str(exc))
             identity = identity_from_event(event)

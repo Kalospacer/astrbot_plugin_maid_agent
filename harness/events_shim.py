@@ -20,6 +20,7 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.star.context import Context
 
+from ..astrbot_compat import resolve_session_plugins_name
 from ..constants import DASHBOARD_UMO
 
 
@@ -27,6 +28,7 @@ def identity_from_event(event: Any) -> dict:
     """从真实聊天 event 抽一份可离线存活的身份快照。"""
     platform_meta = getattr(event, "platform_meta", None)
     message_obj = getattr(event, "message_obj", None)
+    get_extra = getattr(event, "get_extra", None)
     return {
         "senderId": str(event.get_sender_id() or ""),
         "senderName": str(event.get_sender_name() or ""),
@@ -38,6 +40,7 @@ def identity_from_event(event: Any) -> dict:
         "supportStreamingMessage": bool(getattr(platform_meta, "support_streaming_message", False)),
         "supportProactiveMessage": bool(getattr(platform_meta, "support_proactive_message", False)),
         "role": str(getattr(event, "role", "member") or "member"),
+        "canUseAdminRole": get_extra("_api_key_allow_admin_role") if callable(get_extra) else None,
         "messageStr": str(getattr(message_obj, "message_str", "") or ""),
     }
 
@@ -151,7 +154,9 @@ class MaidAgentEvent(CoreAstrMessageEvent):
         self.is_wake = True
         self.is_at_or_wake_command = True
         self.call_llm = False
-        self.plugins_name = None
+        self.plugins_name = resolve_session_plugins_name(context, unified_msg_origin)
+        if "canUseAdminRole" in identity and callable(getattr(self, "set_extra", None)):
+            self.set_extra("_api_key_allow_admin_role", identity.get("canUseAdminRole"))
         self._maid_context = context
         self._maid_umo = unified_msg_origin
 

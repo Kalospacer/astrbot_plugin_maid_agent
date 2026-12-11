@@ -134,12 +134,62 @@ class ApiProxy:
                 break
         return {"items": items, "hasMore": False}
 
+    def _ensure_preset_allowed(self, preset: str) -> None:
+        if preset not in getattr(self.registry.config, "allowed_agent_names", ()):
+            raise RpcError(
+                "agent-preset-not-allowed",
+                f"Agent 不在允许列表: {preset}",
+                {"agentPreset": preset},
+            )
+
+    async def _validate_worker_preset(
+        self,
+        preset: str,
+        *,
+        available: list[str] | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        """Validate `preset` against its exact runnable worker/persona without fallback."""
+        from ..astrbot_compat import (
+            WorkerConfigError,
+            WorkerNotFoundError,
+            resolve_worker,
+        )
+
+        not_found_data: dict = {"agentPreset": preset}
+        if available is not None:
+            not_found_data["available"] = available
+        invalid_data: dict = {"agentPreset": preset}
+        if session_id is not None:
+            invalid_data["sessionId"] = session_id
+
+        try:
+            _, resolved_name = await resolve_worker(
+                self.registry.context,
+                preset,
+                fallback_agent_name=None,
+            )
+        except WorkerNotFoundError as exc:
+            raise RpcError("agent-preset-not-found", str(exc), not_found_data) from exc
+        except WorkerConfigError as exc:
+            raise RpcError("agent-preset-invalid", str(exc), invalid_data) from exc
+
+        if resolved_name.strip() != preset.strip():
+            raise RpcError(
+                "agent-preset-not-found",
+                f"未知的 agent 组合: {preset}",
+                not_found_data,
+            )
+        return resolved_name.strip()
+
     async def session_create(self, payload: dict) -> dict:
         preset = str(payload.get("agentPreset") or "").strip()
         if not preset:
             raise RpcError("agent-preset-required", "控制台任务必须显式选择 Agent。", {})
-        if preset not in getattr(self.registry.config, "allowed_agent_names", ()):
-            raise RpcError("agent-preset-not-allowed", f"Agent 不在允许列表: {preset}", {"agentPreset": preset})
+        self._ensure_preset_allowed(preset)
+        await self._validate_worker_preset(preset)
+        # Recheck allowlist after awaiting worker/persona resolution so concurrent settings updates apply.
+        self._ensure_preset_allowed(preset)
         umo = DASHBOARD_UMO
         sender_id = "dashboard"
         session_id = new_session_id()
@@ -213,25 +263,30 @@ class ApiProxy:
         session_id = str(payload.get("sessionId") or "")
         log = self._require_session(session_id)
         meta = log.load_meta()
-        override = str(meta.get("providerId") or "").strip()
 
         handoff_provider = ""
         driver = self.registry.drivers.get(session_id)
         agent_name = (driver.agent_name if driver else "") or str(meta.get("agentName") or "")
         try:
-            handoff, _ = self.registry.resolve_handoff(
+            worker, _ = await self.registry.resolve_worker(
                 agent_name
             )
-            handoff_provider = str(getattr(handoff, "provider_id", None) or "")
+            handoff_provider = str(worker.provider_id or "")
         except Exception as exc:  # noqa: BLE001
             logger.warning("[maid] 解析会话 agent 失败: session=%s agent=%s err=%s", session_id[:8], agent_name, exc)
 
+        # Re-read meta after awaiting worker resolution so a concurrent session_select_model
+        # override is never shadowed by a pre-await snapshot.
+        meta = log.load_meta()
+        override = str(meta.get("providerId") or "").strip()
         umo = str(meta.get("umo") or DASHBOARD_UMO)
-        effective = (
-            override
-            or handoff_provider
-            or await self.registry.context.get_current_chat_provider_id(umo)
+        default_provider = (
+            ""
+            if (override or handoff_provider)
+            else await self.registry.context.get_current_chat_provider_id(umo)
         )
+        override = str(log.load_meta().get("providerId") or "").strip()
+        effective = override or handoff_provider or default_provider
         providers = []
         current_model = ""
         for provider in self.registry.context.get_all_providers():
@@ -491,47 +546,56 @@ class ApiProxy:
         return {"items": [self._decision_view(item) for item in decisions]}
 
 
-    def _preset_entries(self) -> list[dict]:
-        entries: dict[str, dict] = {}
+    async def _preset_entries(self) -> list[dict]:
+        from ..astrbot_compat import list_worker_names
+
+        names: list[str] = []
         try:
-            orchestrator = getattr(self.registry.context, "subagent_orchestrator", None)
-            handoffs = getattr(orchestrator, "handoffs", None) or []
-            for handoff in handoffs:
-                agent = getattr(handoff, "agent", None)
-                if agent is None:
-                    continue
-                name = str(getattr(agent, "name", "") or "")
-                if not name:
-                    continue
-                entries[name] = {
-                    "id": name,
-                    "trust": "system",
-                    "name": name,
-                }
+            names = await list_worker_names(self.registry.context)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[maid] 读取 subagent 列表失败: %s", exc)
         allowed = set(getattr(self.registry.config, "allowed_agent_names", ()))
-        return sorted((entry for name, entry in entries.items() if name in allowed), key=lambda e: e["id"])
+        return [
+            {"id": name, "trust": "system", "name": name}
+            for name in sorted(names)
+            if name in allowed
+        ]
 
     async def preset_list(self, payload: dict) -> dict:
-        return {"presets": self._preset_entries(), "authorable": False, "hasDocument": False}
+        return {"presets": await self._preset_entries(), "authorable": False, "hasDocument": False}
 
     async def preset_select(self, payload: dict) -> dict:
         session_id = str(payload.get("sessionId") or "")
-        preset = str(payload.get("agentPreset") or "")
+        preset = str(payload.get("agentPreset") or "").strip()
         log = self._require_session(session_id)
-        if any(e.get("type") == "turn/start" for e in log.read_events()):
-            raise RpcError(
-                "agent-preset-locked",
-                "会话已开始对话，不能更换 agent 组合。",
-                {"sessionId": session_id, "agentPreset": preset},
-            )
-        if not preset or preset not in {entry["id"] for entry in self._preset_entries()}:
+
+        def _ensure_session_unlocked() -> None:
+            if any(e.get("type") == "turn/start" for e in log.read_events()):
+                raise RpcError(
+                    "agent-preset-locked",
+                    "会话已开始对话，不能更换 agent 组合。",
+                    {"sessionId": session_id, "agentPreset": preset},
+                )
+
+        _ensure_session_unlocked()
+        entries = await self._preset_entries()
+        available = [e["id"] for e in entries]
+        if not preset or preset not in set(available):
             raise RpcError(
                 "agent-preset-not-found",
                 f"未知的 agent 组合: {preset}",
-                {"agentPreset": preset, "available": [e["id"] for e in self._preset_entries()]},
+                {"agentPreset": preset, "available": available},
             )
+        await self._validate_worker_preset(
+            preset,
+            available=available,
+            session_id=session_id,
+        )
+        # Recheck session existence, lock state, and allowlist after awaiting
+        # store.list() / resolve_worker(), so concurrent delete / prompt / settings updates cannot race.
+        log = self._require_session(session_id)
+        _ensure_session_unlocked()
+        self._ensure_preset_allowed(preset)
         log.update_meta(agentName=preset)
         header = log.load_header() or {}
         header["agentPreset"] = preset

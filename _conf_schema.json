@@ -21,7 +21,7 @@
   },
   "native_tool_whitelist": {
     "description": "保留的主模型工具白名单",
-    "hint": "仅在「隐藏主模型原生工具」开启时生效。在白名单中的工具不会被隐藏，仍暴露给主模型直接调用（如 read_channel、send_message_to_user 等）。",
+    "hint": "仅在「隐藏主模型原生工具」开启时生效。在白名单中的工具不会被隐藏，仍暴露给主模型直接调用（如 read_channel、send_message_to_user 等）；若需主模型在转述时附带媒体文件，请将 send_message_to_user 加入此白名单。",
     "type": "list",
     "default": [],
     "options": [],
@@ -30,8 +30,8 @@
     }
   },
   "hide_transfer_tools": {
-    "description": "隐藏 transfer_to_* 工具",
-    "hint": "仅在 hide_native_tools 关闭时生效。开启后，AstrBot 原生 transfer_to_* 工具会被隐藏；五个 maid 工具仍按原有策略暴露。",
+    "description": "隐藏原生子代理调度工具（transfer_to_* / spawn_agent 等）",
+    "hint": "仅在 hide_native_tools 关闭时生效。开启后，AstrBot 4.29 原生 transfer_to_* 与 4.30+ 原生子代理工具（spawn_agent、list_agents、wait_agent、get_agent_result、send_message、cancel_agent）会被隐藏；五个 maid 工具仍按原有策略暴露。",
     "type": "bool",
     "default": true,
     "condition": {

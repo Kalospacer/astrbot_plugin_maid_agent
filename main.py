@@ -6,11 +6,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import time
-from dataclasses import asdict
-from inspect import isawaitable
+from collections.abc import Awaitable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field, is_dataclass
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from quart import jsonify, make_response, request
@@ -18,8 +23,21 @@ from quart import jsonify, make_response, request
 from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Star, StarTools
-from astrbot.core.utils.history_saver import persist_agent_history
 
+from .astrbot_compat import (
+    deserialize_relay_content,
+    get_builtin_tool,
+    get_computer_use_runtime,
+    get_maid_notification,
+    get_send_message_tool,
+    has_agent_turn_service,
+    list_legacy_builtin_tools,
+    list_registered_tools,
+    make_temp_text_part,
+    resolve_agent_turn_api,
+    resolve_legacy_relay_api,
+    serialize_relay_content,
+)
 from .config import (
     ConfigValidationError,
     _safe_int,
@@ -67,10 +85,186 @@ from .harness.store import SessionStore
 from .harness.tasks import HUMAN_ACTION_MAX_CHARS, MAID_REPORT_STATES
 from .katex_fonts import materialize_katex_fonts
 from .maid_dispatcher import ensure_default_subagent
-from .toolset_adapter import apply_main_tool_policy
+from .toolset_adapter import _get_runtime_computer_tools, apply_main_tool_policy
 
 __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
+RELAY_TURN_TIMEOUT_S = 180.0
+RELAY_CANCEL_TIMEOUT_S = 5.0
+_RELAY_NO_EXTRA_TOOLS_HINT_WITH_SEND = (
+    "本轮仅用于向用户转述上述管家通知，不要调用与转述无关的其他工具或重新派发任务；"
+    "直接用正文回复即可，仅在需要附带媒体文件时才调用 send_message_to_user。"
+)
+_RELAY_NO_EXTRA_TOOLS_HINT_NO_TOOLS = (
+    "本轮仅用于向用户转述上述管家通知，不要调用任何工具或重新派发任务；"
+    "直接用正文回复即可。"
+)
+_LEGACY_RELAY_GUIDANCE_WITH_SEND = (
+    "直接把转述写成正文回复即可，正文会自动送达用户；"
+    "不要调用与转述无关的其他工具或重新派发任务，"
+    "仅在需要附带媒体文件时才调用 send_message_to_user。"
+)
+_LEGACY_RELAY_GUIDANCE_NO_TOOLS = (
+    "直接把转述写成正文回复即可，正文会自动送达用户；"
+    "不要调用任何工具或重新派发任务。"
+)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        params = signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == Parameter.VAR_KEYWORD
+        or (
+            param.name == kwarg_name
+            and param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+        )
+        for param in params
+    )
+
+
+def _relay_monotonic() -> float:
+    return time.monotonic()
+
+
+def _relay_part_type(part: Any) -> str:
+    if isinstance(part, dict):
+        return str(part.get("type") or "").strip().lower()
+    raw_type = getattr(part, "type", None)
+    return str(getattr(raw_type, "value", raw_type) or "").strip().lower()
+
+
+def _extract_relay_plain_text(content: Any) -> str:
+    """Extract user-visible plain text from a 4.30 OutputReady content payload."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    chunks.append(part)
+            elif _relay_part_type(part) in ("plain", "text"):
+                text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                if isinstance(text, str) and text.strip():
+                    chunks.append(text)
+        return " ".join(chunks)
+    if _relay_part_type(content) in ("plain", "text"):
+        text = content.get("text") if isinstance(content, dict) else getattr(content, "text", None)
+        return text if isinstance(text, str) else ""
+    return ""
+
+
+def _has_non_plain_relay_content(content: Any) -> bool:
+    """Return True when a relay output payload carries media/file or other non-plain components."""
+    if content is None or isinstance(content, str):
+        return False
+    parts = content if isinstance(content, (list, tuple)) else (content,)
+    for part in parts:
+        if isinstance(part, str):
+            continue
+        ptype = _relay_part_type(part)
+        if ptype and ptype not in ("plain", "text", "reasoning"):
+            return True
+    return False
+
+
+def _normalize_relay_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _select_relay_outputs(outputs: list[Any]) -> list[Any]:
+    """Select outputs to deliver for a 4.30 relay turn without dropping text alongside media tools.
+
+    Preserves the text-only path when no tool output exists, keeps non-tool replies alongside
+    attachment-only (or distinct-text) tool outputs, and deduplicates replies whose plain text
+    is already contained in the same-chat tool outputs.
+    """
+    tool_outputs = [item for item in outputs if getattr(item, "source", None) == "tool"]
+    if not tool_outputs:
+        return list(outputs)
+    tool_texts = [
+        norm
+        for item in tool_outputs
+        if (norm := _normalize_relay_text(_extract_relay_plain_text(getattr(item, "content", None))))
+    ]
+    combined_tool_text = " ".join(tool_texts)
+    selected: list[Any] = []
+    for item in outputs:
+        if getattr(item, "source", None) == "tool":
+            selected.append(item)
+            continue
+        content = getattr(item, "content", None)
+        reply_text = _normalize_relay_text(_extract_relay_plain_text(content))
+        has_media = _has_non_plain_relay_content(content)
+        if not reply_text and not has_media:
+            continue
+        if (
+            not has_media
+            and reply_text
+            and tool_texts
+            and (any(reply_text in text for text in tool_texts) or reply_text in combined_tool_text)
+        ):
+            continue
+        selected.append(item)
+    return selected
+
+
+def _escape_sql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _canonical_relay_content(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return _canonical_relay_content(model_dump(mode="json"))
+        except TypeError:
+            return _canonical_relay_content(model_dump())
+    if is_dataclass(value) and not isinstance(value, type):
+        return _canonical_relay_content(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _canonical_relay_content(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_relay_content(item) for item in value]
+    attrs = getattr(value, "__dict__", None)
+    if isinstance(attrs, dict) and attrs:
+        return _canonical_relay_content(attrs)
+    return repr(value)
+
+
+def _relay_output_fingerprint(item: Any) -> str:
+    payload = {
+        "source": str(getattr(item, "source", "") or ""),
+        "content": _canonical_relay_content(getattr(item, "content", None)),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+@dataclass(frozen=True)
+class _PendingRelayItem:
+    item_id: str
+    source: str
+    content: Any
+
+
+@dataclass
+class _PendingRelayBatch:
+    items: list[_PendingRelayItem]
+    accepted: set[str] = field(default_factory=set)
+
+
+def _relay_output_receipt_id(key: str, fingerprint: str, occurrence: int) -> str:
+    return f"{key}:sha:{fingerprint}:{occurrence}"
 
 _SETTINGS_SCHEMA_CACHE: dict | None = None
 
@@ -183,6 +377,7 @@ class MaidAgent(Star):
             self.config.save_config()
         self.maid_mode_config = load_maid_mode_config(self.config, strict=False)
         self._active_asyncio_tasks: set[asyncio.Task] = set()
+        self._observed_request_tools: set[str] = set()
 
         data_root = Path(StarTools.get_data_dir(PLUGIN_DATA_DIR_NAME))
         self.db = Database(data_root / "maid.sqlite")
@@ -533,7 +728,8 @@ class MaidAgent(Star):
 
     def _sync_config_from_store(self) -> None:
         """从 self.config 同步最新配置到 maid_mode_config（兼容用户在 AstrBot 原生插件配置弹窗直接保存）。"""
-        if not isinstance(self.config, dict) or not self.config:
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict) or not raw_cfg:
             return
         try:
             candidate = dict(self.config)
@@ -558,12 +754,20 @@ class MaidAgent(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug("[maid] 同步配置跳过: %s", exc)
 
-    def _collect_available_tool_names(self) -> list[str]:
-        """枚举当前 AstrBot 已注册的所有工具名（含插件/MCP 工具、内置工具及已选白名单项，排除 5 个 maid 控制工具）。"""
-        names: set[str] = set()
-        for existing in self.maid_mode_config.native_tool_whitelist:
-            if existing and existing.strip():
-                names.add(existing.strip())
+    def _collect_available_tool_names(self, request_tools: Any = None) -> list[str]:
+        """枚举当前 AstrBot 已注册与原生可用工具名（兼容 4.29 与 4.30+），排除 maid 控制工具。"""
+        excluded = MAID_TOOL_NAMES | MAID_WORKER_ONLY_TOOL_NAMES | {MAID_DELIVER_FILE_TOOL_NAME}
+        observed: set[str] | None = getattr(self, "_observed_request_tools", None)
+        if observed is None:
+            observed = set()
+            self._observed_request_tools = observed
+        if request_tools is not None:
+            for tool in getattr(request_tools, "tools", None) or ():
+                tname = str(getattr(tool, "name", "") or "").strip()
+                if tname and tname not in excluded:
+                    observed.add(tname)
+
+        names: set[str] = set(observed)
         try:
             tool_mgr = (
                 self.context.get_llm_tool_manager()
@@ -571,28 +775,37 @@ class MaidAgent(Star):
                 else None
             )
             if tool_mgr is not None:
-                for tool in getattr(tool_mgr, "func_list", None) or ():
+                for tool in list_registered_tools(tool_mgr):
                     tname = str(getattr(tool, "name", "") or "").strip()
-                    if tname and tname not in MAID_TOOL_NAMES and tname not in MAID_WORKER_ONLY_TOOL_NAMES:
+                    if tname:
                         names.add(tname)
-                iter_builtin = getattr(tool_mgr, "iter_builtin_tools", None)
-                if callable(iter_builtin):
-                    for tool in iter_builtin() or ():
-                        tname = str(getattr(tool, "name", "") or "").strip()
-                        if tname and tname not in MAID_TOOL_NAMES:
-                            names.add(tname)
-                else:
-                    for tool in (getattr(tool_mgr, "builtin_func_list", None) or {}).values():
-                        tname = str(getattr(tool, "name", "") or "").strip()
-                        if tname and tname not in MAID_TOOL_NAMES:
-                            names.add(tname)
+                for tool in list_legacy_builtin_tools(tool_mgr):
+                    tname = str(getattr(tool, "name", "") or "").strip()
+                    if tname:
+                        names.add(tname)
+
+            cfg = self.context.get_config() if callable(getattr(self.context, "get_config", None)) else {}
+            settings = cfg.get("provider_settings", {}) if isinstance(cfg, dict) else {}
+            if not isinstance(settings, dict):
+                settings = {}
+            runtime = get_computer_use_runtime(settings)
+            names.update(_get_runtime_computer_tools(runtime, tool_mgr, settings).keys())
+
+            send_tool = get_send_message_tool(tool_mgr=tool_mgr)
+            if send_tool is not None and getattr(send_tool, "name", None):
+                names.add(str(send_tool.name).strip())
         except Exception as exc:  # noqa: BLE001
             logger.debug("[maid] 收集可用工具名失败: %s", exc)
+
+        names -= excluded
+        for existing in self.maid_mode_config.native_tool_whitelist:
+            if existing and existing.strip():
+                names.add(existing.strip())
         return sorted(names)
 
-    def _refresh_tool_whitelist_schema_options(self) -> list[str]:
+    def _refresh_tool_whitelist_schema_options(self, request_tools: Any = None) -> list[str]:
         """将当前可用工具名列表实时写入本地 schema 缓存与 AstrBot 插件配置 schema.options。"""
-        options = self._collect_available_tool_names()
+        options = self._collect_available_tool_names(request_tools)
         schema_cache = _load_settings_schema()
         if isinstance(schema_cache, dict) and isinstance(
             schema_cache.get("native_tool_whitelist"), dict
@@ -623,16 +836,31 @@ class MaidAgent(Star):
 
     @filter.on_llm_request()
     async def _on_main_llm_request(self, _event, req) -> None:
-        """主模型（大小姐）请求的 maid 模式处理：工具可见性策略 + 原始请求 dump。
+        """主模型（大小姐）请求的 maid 模式处理：转述拦截 + 工具可见性策略 + 原始请求 dump。
 
         maid 子代理直接走 ``ToolLoopAgentRunner``（``maid_dispatcher._build_runner``），
         不经过 ``OnLLMRequestEvent`` 管道钩子，因此这里只影响主模型的请求，不会剥掉
         maid 自己的工具。dump 放在策略之后，日志里看到的就是过滤后的工具列表。
         配置实时读取：改配置后下一次请求立即生效，无需重启。
         """
+        note = get_maid_notification(_event)
+        is_relay = note is not None
+        if note is not None:
+            curr_cid = await self.context.conversation_manager.get_curr_conversation_id(
+                _event.unified_msg_origin
+            )
+            if (
+                curr_cid != note["conversation_id"]
+                or not self.registry.epoch_active(_event.unified_msg_origin, note["epoch"])
+            ):
+                _event.stop_event()
+                return
         self._sync_config_from_store()
-        self._refresh_tool_whitelist_schema_options()
+        if not is_relay:
+            self._refresh_tool_whitelist_schema_options(req.func_tool)
         cfg = self.maid_mode_config
+        # 转述轮次保持与常规回合一致的 req.func_tool 与 req.system_prompt，
+        # 不替换为单工具 ToolSet，通过用户侧临时提示约束行为以保护主对话 KV-Cache。
         if req.func_tool is not None:
             apply_main_tool_policy(
                 req.func_tool,
@@ -640,13 +868,46 @@ class MaidAgent(Star):
                 hide_transfer_tools=cfg.hide_transfer_tools,
                 native_tool_whitelist=cfg.native_tool_whitelist,
             )
-        if req.func_tool is not None and any(
-            req.func_tool.get_tool(name) is not None
-            for name in (MAID_AGENT_TOOL_NAME, MAID_SEND_MESSAGE_TOOL_NAME)
+        if note is not None:
+            if req.contexts is None:
+                req.contexts = []
+            req.contexts.append({"role": "assistant", "content": note["summary"]})
+            if req.extra_user_content_parts is None:
+                req.extra_user_content_parts = []
+            has_send_tool = bool(
+                req.func_tool is not None
+                and req.func_tool.get_tool("send_message_to_user") is not None
+            )
+            relay_hint = (
+                _RELAY_NO_EXTRA_TOOLS_HINT_WITH_SEND
+                if has_send_tool
+                else _RELAY_NO_EXTRA_TOOLS_HINT_NO_TOOLS
+            )
+            relay_instruction = str(note.get("instruction") or "").strip()
+            if relay_hint not in relay_instruction:
+                relay_instruction = (
+                    f"{relay_instruction}\n{relay_hint}"
+                    if relay_instruction
+                    else relay_hint
+                )
+            req.extra_user_content_parts.append(make_temp_text_part(relay_instruction))
+        if (
+            self._has_enabled_dispatch_rules()
+            and req.func_tool is not None
+            and any(
+                req.func_tool.get_tool(name) is not None
+                for name in (MAID_AGENT_TOOL_NAME, MAID_SEND_MESSAGE_TOOL_NAME)
+            )
         ):
-            req.system_prompt = f"{req.system_prompt or ''}\n\n{self._dispatch_guide()}".strip()
+            req.system_prompt = (
+                f"{getattr(req, 'system_prompt', '') or ''}\n\n{self._dispatch_guide()}"
+            ).strip()
         if cfg.log_raw_llm_io:
             dump_raw_llm_request(req, source="main")
+
+    def _has_enabled_dispatch_rules(self) -> bool:
+        """是否存在至少一条已启用的派发规则。"""
+        return any(rule.enabled for rule in self.maid_mode_config.dispatch_rules)
 
     def _dispatch_guide(self) -> str:
         """每次派发使用的评估说明，附上启用的规则（对应 superagent prompts/admission.md）。"""
@@ -731,6 +992,7 @@ class MaidAgent(Star):
             None,
         )
         if report is None or not self.registry.epoch_active(task["umo"], task["epoch"]):
+            self._record_receipt(key)
             return
         driver = self.registry.driver(task["sessionId"])
         try:
@@ -759,20 +1021,372 @@ class MaidAgent(Star):
         return "\n".join(lines)
 
     async def _relay_report(self, task: dict, report: dict, kind: str, key: str) -> bool:
-        """唤醒大小姐转述管家的上报；返回是否真的唤醒了。
+        """唤醒大小姐转述管家的上报；按宿主版本自动分派 4.30 run_turn 或 4.29 build_main_agent。"""
+        if has_agent_turn_service(self.context):
+            return await self._relay_report_v430(task, report, kind, key)
+        return await self._relay_report_v429(task, report, kind, key)
 
-        这条路径绕开 pipeline 自己起主 agent，所以必须自己拿 UMO 的 session
-        lock：管家随时可能在用户正说话的回合中间上报，不排队就会有两个 runner
-        同时读写同一份 conversation history。
-        """
-        from astrbot.core.agent.tool import ToolSet
-        from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
-        from astrbot.core.cron.events import CronMessageEvent
-        from astrbot.core.platform.message_session import MessageSession as _MS
-        from astrbot.core.provider.entities import ProviderRequest
-        from astrbot.core.tools.message_tools import SendMessageToUserTool
-        from astrbot.core.utils.active_event_registry import active_event_registry
-        from astrbot.core.utils.session_lock import session_lock_manager
+    def _pending_relay_cache(self) -> dict[str, _PendingRelayBatch]:
+        cache = getattr(self, "_relay_pending_outputs", None)
+        if cache is None:
+            cache = {}
+            self._relay_pending_outputs = cache
+        return cache
+
+    def _relay_cleanup_tasks(self) -> dict[str, tuple[str, asyncio.Task]]:
+        cleanups = getattr(self, "_relay_cleanups", None)
+        if cleanups is None:
+            cleanups = {}
+            self._relay_cleanups = cleanups
+        return cleanups
+
+    def _find_unsettled_relay_cleanup(self, key: str, umo: str) -> asyncio.Task | None:
+        cleanups = self._relay_cleanup_tasks()
+        finished_keys: list[str] = []
+        matched: asyncio.Task | None = None
+        for entry_key, (entry_umo, task) in cleanups.items():
+            if task.done():
+                finished_keys.append(entry_key)
+                continue
+            if matched is None and (entry_key == key or entry_umo == umo):
+                matched = task
+        for entry_key in finished_keys:
+            cleanups.pop(entry_key, None)
+        return matched
+
+    async def _run_bounded_relay_cleanup(
+        self,
+        key: str,
+        umo: str,
+        coro: Awaitable[None],
+        timeout_s: float,
+    ) -> None:
+        cleanups = self._relay_cleanup_tasks()
+        cleanup_task = asyncio.create_task(coro, name=f"maid-relay-cancel-{key[:16]}")
+        cleanups[key] = (umo, cleanup_task)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            entry = cleanups.get(key)
+            if entry is not None and entry[1] is done_task:
+                cleanups.pop(key, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("[maid] 转述取消清理异常: key=%s err=%s", key[:16], exc)
+
+        cleanup_task.add_done_callback(_on_done)
+        if timeout_s > 0:
+            await asyncio.wait({cleanup_task}, timeout=timeout_s)
+        else:
+            await asyncio.sleep(0)
+        if not cleanup_task.done():
+            logger.warning(
+                "[maid] 转述取消清理超过 %.2fs 尚未结束，已保留后台清理所有权: key=%s",
+                timeout_s,
+                key[:16],
+            )
+
+    def _save_relay_batch(self, key: str, batch: _PendingRelayBatch) -> None:
+        encoded_items: list[dict[str, Any]] = []
+        for item in batch.items:
+            content_kind, content_payload = serialize_relay_content(item.content)
+            encoded_items.append(
+                {
+                    "item_id": item.item_id,
+                    "source": item.source,
+                    "content_kind": content_kind,
+                    "content": content_payload,
+                }
+            )
+        serialized = json.dumps({"items": encoded_items}, ensure_ascii=False)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT OR REPLACE INTO relay_batches (key, payload, created_at) VALUES (?, ?, ?)",
+                (key, serialized, c.now_ms()),
+            )
+
+    def _load_relay_batch(self, key: str) -> _PendingRelayBatch | None:
+        row = self.db.execute(
+            "SELECT payload FROM relay_batches WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[0])
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(raw_items, list) or not raw_items:
+                return None
+            items: list[_PendingRelayItem] = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    return None
+                item_id = str(entry.get("item_id") or "").strip()
+                if not item_id:
+                    return None
+                content = deserialize_relay_content(
+                    str(entry.get("content_kind") or ""),
+                    entry.get("content"),
+                )
+                items.append(
+                    _PendingRelayItem(
+                        item_id=item_id,
+                        source=str(entry.get("source") or ""),
+                        content=content,
+                    )
+                )
+            return _PendingRelayBatch(items=items)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[maid] 加载持久化转述批次失败，将回退重跑: key=%s err=%s", key[:16], exc)
+            return None
+
+    @asynccontextmanager
+    async def _chat_delivery_lock(self, umo: str):
+        chats = getattr(self.registry, "chats", None)
+        lock_fn = getattr(chats, "lock", None)
+        lock = lock_fn(umo) if callable(lock_fn) else None
+        if lock is not None and hasattr(lock, "__aenter__"):
+            async with lock:
+                yield
+        else:
+            yield
+
+    def _has_receipt(self, receipt_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (receipt_id,)).fetchone() is not None
+
+    def _record_output_receipt(self, sha_receipt: str) -> None:
+        now = c.now_ms()
+        with self.db.transaction():
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (sha_receipt, now))
+
+    async def _relay_report_v430(self, task: dict, report: dict, kind: str, key: str) -> bool:
+        """AstrBot 4.30+ 路径：通过 ``context.agent.run_turn`` 唤醒原主会话并逐条守卫投递。"""
+        PlainInput, TurnStatus, chain_from_content = resolve_agent_turn_api()
+        umo, cid = task["umo"], task["conversationId"]
+        manager = self.context.conversation_manager
+        timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
+        cancel_timeout_s = float(
+            getattr(self, "_relay_cancel_timeout_s", RELAY_CANCEL_TIMEOUT_S)
+        )
+        deadline = _relay_monotonic() + timeout_s
+
+        def _remaining_budget() -> float:
+            return max(0.0, deadline - _relay_monotonic())
+
+        async def _is_stale(*, strict_deadline: bool = True) -> bool:
+            wait_budget = (
+                _remaining_budget()
+                if strict_deadline
+                else max(_remaining_budget(), min(max(timeout_s, 0.0), cancel_timeout_s))
+            )
+            if wait_budget <= 0.0:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            try:
+                curr_cid = await asyncio.wait_for(
+                    manager.get_curr_conversation_id(umo),
+                    timeout=wait_budget,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）") from exc
+            return curr_cid != cid or not self.registry.epoch_active(umo, task["epoch"])
+
+        if await _is_stale(strict_deadline=True):
+            self._record_receipt(key)
+            return False
+
+        pending_cache = self._pending_relay_cache()
+        batch = pending_cache.get(key)
+        if batch is None:
+            batch = self._load_relay_batch(key)
+            if batch is not None:
+                pending_cache[key] = batch
+        if batch is None:
+            blocking_cleanup = self._find_unsettled_relay_cleanup(key, umo)
+            if blocking_cleanup is not None and not blocking_cleanup.done():
+                wait_budget = min(cancel_timeout_s, _remaining_budget())
+                if wait_budget > 0:
+                    await asyncio.wait({blocking_cleanup}, timeout=wait_budget)
+                if not blocking_cleanup.done():
+                    raise TimeoutError(
+                        f"上一轮管家转述取消清理尚未完成，暂不重叠发起新转述（key={key[:16]}）"
+                    )
+
+            instruction = (
+                "请用自己的口吻把管家的问题转达给用户。"
+                if kind == "question"
+                else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
+            )
+
+            async def _start_run() -> Any:
+                return await self.context.agent.run_turn(
+                    umo=umo,
+                    conversation_id=cid,
+                    input_message=[PlainInput(text="Output your last task result below.")],
+                    metadata={
+                        "maid_notification": {
+                            "epoch": task["epoch"],
+                            "conversation_id": cid,
+                            "summary": self._relay_notice(task, report, kind),
+                            "instruction": instruction,
+                        }
+                    },
+                    send_to_user=False,
+                )
+
+            async def _cleanup_startup(task_to_cancel: asyncio.Task) -> None:
+                if not task_to_cancel.done():
+                    task_to_cancel.cancel()
+                try:
+                    maybe_run = await task_to_cancel
+                except BaseException:
+                    return
+                cancel_fn = getattr(maybe_run, "cancel", None)
+                if callable(cancel_fn):
+                    with contextlib.suppress(Exception):
+                        await cancel_fn()
+
+            async def _cleanup_run(active_run: Any, active_collect: asyncio.Task | None) -> None:
+                if active_collect is not None and not active_collect.done():
+                    active_collect.cancel()
+                cancel_fn = getattr(active_run, "cancel", None)
+                if callable(cancel_fn):
+                    with contextlib.suppress(Exception):
+                        await cancel_fn()
+                if active_collect is not None:
+                    with contextlib.suppress(BaseException):
+                        await active_collect
+
+            remaining = _remaining_budget()
+            if remaining <= 0.0:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+
+            start_task = asyncio.create_task(_start_run(), name=f"maid-relay-start-{key[:16]}")
+            try:
+                done, _ = await asyncio.wait({start_task}, timeout=remaining)
+            except asyncio.CancelledError:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_startup(start_task), cancel_timeout_s
+                )
+                raise
+            if start_task not in done:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_startup(start_task), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            run = start_task.result()
+
+            outputs: list[Any] = []
+
+            async def _collect_run() -> Any:
+                async for event in run.events():
+                    if event.type == "output.ready":
+                        outputs.append(event.payload)
+                return await run.result()
+
+            remaining = _remaining_budget()
+            if remaining <= 0.0:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, None), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+
+            collect_task = asyncio.create_task(_collect_run(), name=f"maid-relay-collect-{key[:16]}")
+            try:
+                done, _ = await asyncio.wait({collect_task}, timeout=remaining)
+            except asyncio.CancelledError:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, collect_task), cancel_timeout_s
+                )
+                raise
+            if collect_task not in done:
+                await self._run_bounded_relay_cleanup(
+                    key, umo, _cleanup_run(run, collect_task), cancel_timeout_s
+                )
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            result = collect_task.result()
+
+            if result.status == TurnStatus.FAILED:
+                err_info = getattr(result, "error", None)
+                err_msg = (
+                    getattr(err_info, "message", None)
+                    or str(err_info or getattr(result, "reason", "") or "unknown error")
+                )
+                raise RuntimeError(f"管家转述主会话执行失败: {err_msg}")
+            if result.status != TurnStatus.COMPLETED:
+                return False
+            if str(getattr(result, "reason", "") or "").strip().lower() == "skipped":
+                self._record_receipt(key)
+                return False
+
+            if await _is_stale(strict_deadline=False):
+                self._record_receipt(key)
+                return False
+
+            outputs = [item for item in outputs if item.target_umo == umo]
+            deliver = _select_relay_outputs(outputs)
+            if not deliver:
+                raise RuntimeError("管家转述主会话未产生可投递到原会话的输出")
+            seen_fingerprints: dict[str, int] = {}
+            batch_items: list[_PendingRelayItem] = []
+            for item in deliver:
+                fingerprint = _relay_output_fingerprint(item)
+                occ = seen_fingerprints.get(fingerprint, 0)
+                seen_fingerprints[fingerprint] = occ + 1
+                batch_items.append(
+                    _PendingRelayItem(
+                        item_id=_relay_output_receipt_id(key, fingerprint, occ),
+                        source=str(getattr(item, "source", "") or ""),
+                        content=getattr(item, "content", None),
+                    )
+                )
+            batch = _PendingRelayBatch(items=batch_items)
+            self._save_relay_batch(key, batch)
+            pending_cache[key] = batch
+
+        from .harness.events_shim import ScopedContext
+
+        def _delivery_allowed() -> bool:
+            return self.registry.epoch_active(umo, task["epoch"])
+
+        guarded_ctx = ScopedContext(self.context, _delivery_allowed)
+        delivered_any = False
+        for item in batch.items:
+            receipt_id = item.item_id
+            if self._has_receipt(receipt_id):
+                delivered_any = True
+                continue
+            if receipt_id in batch.accepted:
+                self._record_output_receipt(receipt_id)
+                delivered_any = True
+                continue
+            async with self._chat_delivery_lock(umo):
+                if await _is_stale(strict_deadline=False):
+                    self._record_receipt(key)
+                    return delivered_any
+                sent_ok = await guarded_ctx.send_message(umo, chain_from_content(item.content))
+                if not sent_ok:
+                    if not _delivery_allowed():
+                        self._record_receipt(key)
+                        return delivered_any
+                    raise RuntimeError("管家转述未投递到原会话")
+                batch.accepted.add(receipt_id)
+                self._record_output_receipt(receipt_id)
+                delivered_any = True
+        self._record_receipt(key)
+        return delivered_any
+
+    async def _relay_report_v429(self, task: dict, report: dict, kind: str, key: str) -> bool:
+        """AstrBot <=4.29 路径：通过 ``build_main_agent`` + ``session_lock_manager`` 唤醒主会话。"""
+        legacy = resolve_legacy_relay_api()
+        MainAgentBuildConfig = legacy["MainAgentBuildConfig"]
+        build_main_agent = legacy["build_main_agent"]
+        CronMessageEvent = legacy["CronMessageEvent"]
+        persist_agent_history = legacy["persist_agent_history"]
+        _MS = legacy["MessageSession"]
+        ProviderRequest = legacy["ProviderRequest"]
+        SendMessageToUserTool = legacy["SendMessageToUserTool"]
+        active_event_registry = legacy["active_event_registry"]
+        session_lock_manager = legacy["session_lock_manager"]
 
         from .harness.events_shim import ScopedContext
 
@@ -824,6 +1438,30 @@ class MaidAgent(Star):
                 conv = await ctx.conversation_manager.get_conversation(umo, conversation_id)
                 if conv is None:
                     return False
+                self._sync_config_from_store()
+                cfg = self.maid_mode_config
+                send_tool = get_builtin_tool(
+                    SendMessageToUserTool,
+                    tool_mgr=ctx.get_llm_tool_manager(),
+                )
+                send_tool_name = (
+                    str(getattr(send_tool, "name", "") or "").strip()
+                    if send_tool is not None
+                    else ""
+                )
+                send_tool_allowed = bool(
+                    send_tool is not None
+                    and send_tool_name
+                    and (
+                        not cfg.hide_native_tools
+                        or send_tool_name in cfg.native_tool_whitelist
+                    )
+                )
+                initial_guidance = (
+                    _LEGACY_RELAY_GUIDANCE_WITH_SEND
+                    if send_tool_allowed
+                    else _LEGACY_RELAY_GUIDANCE_NO_TOOLS
+                )
                 req = ProviderRequest()
                 req.conversation = conv
                 req.contexts = json.loads(conv.history or "[]")
@@ -834,15 +1472,7 @@ class MaidAgent(Star):
                     if kind == "question"
                     else "管家上报了任务状态，下面是它的通知。请用你自己的口吻向用户简短转述报告内容，不要展开复述中间过程。"
                 )
-                req.prompt = (
-                    f"{lead}直接把转述写成正文回复即可，正文会自动送达用户；"
-                    "仅在需要附带媒体文件时才调用 send_message_to_user。\n\n"
-                    f"{summary}"
-                )
-                req.func_tool = ToolSet()
-                send_tool = ctx.get_llm_tool_manager().get_builtin_tool(SendMessageToUserTool)
-                if send_tool is not None:
-                    req.func_tool.add_tool(send_tool)
+                req.prompt = f"{lead}{initial_guidance}\n\n{summary}"
                 from .toolset_adapter import _load_provider_settings, load_execution_settings
 
                 settings = load_execution_settings(ctx, umo)
@@ -854,18 +1484,72 @@ class MaidAgent(Star):
                     streaming_response=False,
                     provider_settings=_load_provider_settings(ctx, umo),
                 )
-                result_build = await build_main_agent(event=cron_event, plugin_context=ctx, config=config, req=req)
+                build_kwargs: dict[str, Any] = {
+                    "event": cron_event,
+                    "plugin_context": ctx,
+                    "config": config,
+                    "req": req,
+                }
+                if _callable_accepts_kwarg(build_main_agent, "apply_reset"):
+                    build_kwargs["apply_reset"] = False
+                result_build = await build_main_agent(**build_kwargs)
                 if result_build is None:
                     return False
-                # build_main_agent 会把人格工具集并进来，管家专用工具要再剔除一次。
-                if result_build.provider_request.func_tool is not None:
-                    for name in MAID_WORKER_ONLY_TOOL_NAMES:
-                        result_build.provider_request.func_tool.remove_tool(name)
-                runner = result_build.agent_runner
-                runner_holder["runner"] = runner
-                if cancelled["value"]:
-                    runner.request_stop()
-                    return False
+                reset_coro = getattr(result_build, "reset_coro", None)
+                reset_awaited = False
+                try:
+                    # 沿用主会话一致的工具集顺序与过滤策略，不预置单工具 ToolSet 以保护 KV-Cache。
+                    # 推迟 runner.reset() 到过滤之后，确保 skills_like 模式下原始可执行工具集与
+                    # 轻量 schema 视图均基于同一份过滤结果派生。
+                    relay_req = result_build.provider_request
+                    if relay_req.func_tool is not None:
+                        apply_main_tool_policy(
+                            relay_req.func_tool,
+                            hide_native_tools=cfg.hide_native_tools,
+                            hide_transfer_tools=cfg.hide_transfer_tools,
+                            native_tool_whitelist=cfg.native_tool_whitelist,
+                        )
+                        for name in MAID_WORKER_ONLY_TOOL_NAMES:
+                            relay_req.func_tool.remove_tool(name)
+                        if (
+                            send_tool_allowed
+                            and send_tool is not None
+                            and relay_req.func_tool.get_tool(send_tool_name) is None
+                        ):
+                            relay_req.func_tool.add_tool(send_tool)
+                    actual_has_send = bool(
+                        send_tool_name
+                        and relay_req.func_tool is not None
+                        and relay_req.func_tool.get_tool(send_tool_name) is not None
+                    )
+                    final_guidance = (
+                        _LEGACY_RELAY_GUIDANCE_WITH_SEND
+                        if actual_has_send
+                        else _LEGACY_RELAY_GUIDANCE_NO_TOOLS
+                    )
+                    if (
+                        final_guidance != initial_guidance
+                        and isinstance(getattr(relay_req, "prompt", None), str)
+                    ):
+                        relay_req.prompt = relay_req.prompt.replace(
+                            initial_guidance, final_guidance, 1
+                        )
+                    runner = result_build.agent_runner
+                    runner_holder["runner"] = runner
+                    if cancelled["value"]:
+                        runner.request_stop()
+                        return False
+                    if reset_coro is not None:
+                        reset_awaited = True
+                        await reset_coro
+                    if cancelled["value"]:
+                        runner.request_stop()
+                        return False
+                finally:
+                    if reset_coro is not None and not reset_awaited:
+                        close_fn = getattr(reset_coro, "close", None)
+                        if callable(close_fn):
+                            close_fn()
                 while not runner.done():
                     async for _ in runner.step():
                         pass
@@ -899,7 +1583,15 @@ class MaidAgent(Star):
             active_event_registry.unregister(cron_event)
 
     def _record_receipt(self, key: str) -> None:
-        self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
+        escaped = _escape_sql_like(key)
+        with self.db.transaction():
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
+            self.db.execute(
+                "DELETE FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
+                (f"{escaped}:idx:%", f"{escaped}:sha:%"),
+            )
+            self.db.execute("DELETE FROM relay_batches WHERE key = ?", (key,))
+        self._pending_relay_cache().pop(key, None)
 
     @filter.llm_tool(name=MAID_SEND_MESSAGE_TOOL_NAME)
     async def maid_send_message(

@@ -21,7 +21,7 @@
   },
   "native_tool_whitelist": {
     "description": "保留的主模型工具白名单",
-    "hint": "仅在「隐藏主模型原生工具」开启时生效。在白名单中的工具不会被隐藏，仍暴露给主模型直接调用（如 read_channel、send_message_to_user 等）。",
+    "hint": "仅在「隐藏主模型原生工具」开启时生效。在白名单中的工具不会被隐藏，仍暴露给主模型直接调用（如 read_channel、send_message_to_user 等）；若需主模型在转述时附带媒体文件，请将 send_message_to_user 加入此白名单。",
     "type": "list",
     "default": [],
     "options": [],

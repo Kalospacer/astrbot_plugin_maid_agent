@@ -209,12 +209,15 @@ async def test_empty_or_disabled_dispatch_rules_skip_system_prompt_injection(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_schema_mode", ["full", "skills_like"])
 async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_order(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, tool_schema_mode: str
 ):
-    """AstrBot <=4.29 relay path must not pre-seed req.func_tool=[send_tool] before build_main_agent."""
+    """AstrBot <=4.29 relay path must not pre-seed req.func_tool and must filter before deferred reset()."""
     observed_pre_build_func_tool: list = []
-    observed_post_build_tools: list[list[str]] = []
+    observed_apply_reset: list[bool] = []
+    observed_advertised_tools: list[list[str]] = []
+    observed_raw_lookup_tools: list[list[str]] = []
     observed_prompts: list[str] = []
     conv_obj = SimpleNamespace(history=json.dumps([{"role": "user", "content": "hi"}]))
 
@@ -233,15 +236,35 @@ async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_
             super().__init__(name="send_message_to_user", description="", parameters={})
 
     class _FakeRunner:
-        def __init__(self, req):
+        def __init__(self, req, *, schema_mode: str):
             self._req = req
+            self._schema_mode = schema_mode
+            self._skill_like_raw_tool_set: compat.ToolSet | None = None
+            self._reset_done = False
             self._done = False
+
+        async def reset(self):
+            self._reset_done = True
+            if self._schema_mode == "skills_like" and self._req.func_tool is not None:
+                # Mirror AstrBot 4.29.4 ToolLoopAgentRunner.reset(): snapshot raw executable tools
+                # and replace req.func_tool with a separate schema-only view.
+                self._skill_like_raw_tool_set = self._req.func_tool
+                self._req.func_tool = compat.ToolSet(
+                    [
+                        compat.FunctionTool(name=t.name, description="light", parameters={})
+                        for t in self._skill_like_raw_tool_set.tools
+                    ]
+                )
 
         def done(self):
             return self._done
 
         async def step(self):
-            observed_post_build_tools.append([t.name for t in self._req.func_tool.tools])
+            assert self._reset_done is True, "deferred reset_coro must be awaited before stepping"
+            observed_advertised_tools.append([t.name for t in self._req.func_tool.tools])
+            lookup_set = self._skill_like_raw_tool_set or self._req.func_tool
+            observed_raw_lookup_tools.append([t.name for t in lookup_set.tools])
+            observed_prompts.append(self._req.prompt)
             self._done = True
             if False:
                 yield
@@ -260,16 +283,21 @@ async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_
     async def _fake_lock(_umo):
         yield
 
-    async def _fake_build_main_agent(*, event, plugin_context, config, req):
+    async def _fake_build_main_agent(*, event, plugin_context, config, req, apply_reset: bool = True):
         observed_pre_build_func_tool.append(req.func_tool)
-        observed_prompts.append(req.prompt)
+        observed_apply_reset.append(apply_reset)
         # Simulate canonical persona tool assembly (persona tools first, then proactive tool)
         persona_tools = _sample_tools()
         if req.func_tool is None:
             req.func_tool = persona_tools
         else:
             req.func_tool.merge(persona_tools)
-        return SimpleNamespace(agent_runner=_FakeRunner(req), provider_request=req)
+        runner = _FakeRunner(req, schema_mode=config.tool_schema_mode)
+        reset_coro = runner.reset()
+        if apply_reset:
+            await reset_coro
+            return SimpleNamespace(agent_runner=runner, provider_request=req, reset_coro=None)
+        return SimpleNamespace(agent_runner=runner, provider_request=req, reset_coro=reset_coro)
 
     async def _fake_persist(conv_mgr, *, event, req, summary_note):
         conv_obj.history = json.dumps([{"role": "assistant", "content": summary_note}])
@@ -298,7 +326,10 @@ async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_
     ctx = SimpleNamespace(
         conversation_manager=_FakeConvMgr(),
         get_llm_tool_manager=lambda: SimpleNamespace(get_builtin_tool=lambda cls: cls()),
-        get_config=lambda umo=None: {"agent_runner": {"config": {"misc": {"tool_call_timeout": 30}}}},
+        get_config=lambda umo=None: {
+            "agent_runner": {"config": {"misc": {"tool_call_timeout": 30}}},
+            "provider_settings": {"tool_schema_mode": tool_schema_mode},
+        },
         send_message=AsyncMock(return_value=True),
     )
     cfg = MaidModeConfig(hide_native_tools=False, hide_transfer_tools=True)
@@ -313,13 +344,172 @@ async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_
         }
         report = {"state": "ready", "summary": "结果 OK"}
         assert await plugin._relay_report(task, report, "result", "key-429-kv") is True
-        # req.func_tool must NOT be pre-seeded before build_main_agent
+        # req.func_tool must NOT be pre-seeded before build_main_agent, and reset must be deferred
         assert observed_pre_build_func_tool == [None]
-        # Canonical ordering preserved & policy applied (worker-only & transfer tools removed)
-        assert observed_post_build_tools == [
-            ["maid_agent", "maid_send_message", "web_search", "send_message_to_user"]
-        ]
+        assert observed_apply_reset == [False]
+        expected_tools = ["maid_agent", "maid_send_message", "web_search", "send_message_to_user"]
+        # Both advertised schema and skills_like raw executable lookup match filtered canonical order
+        assert observed_advertised_tools == [expected_tools]
+        assert observed_raw_lookup_tools == [expected_tools]
         assert "不要调用与转述无关的其他工具" in observed_prompts[0]
+        assert "send_message_to_user" in observed_prompts[0]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_v429_relay_syncs_config_filters_skills_like_raw_tools_and_aligns_prompt(
+    tmp_path, monkeypatch
+):
+    """v4.29 relay syncs store config before filtering, cleans skills_like raw lookup, and aligns prompt."""
+    conv_obj = SimpleNamespace(history=json.dumps([{"role": "user", "content": "hi"}]))
+    observed: list[tuple[list[str], list[str], str]] = []
+
+    class _FakeConvMgr:
+        async def get_curr_conversation_id(self, umo):
+            return "cid-429"
+
+        async def get_conversation(self, umo, cid):
+            return conv_obj
+
+        async def update_conversation(self, umo, cid, history=None):
+            return None
+
+    class _FakeSendTool(compat.FunctionTool):
+        def __init__(self):
+            super().__init__(name="send_message_to_user", description="", parameters={})
+
+    class _SkillsLikeRunner:
+        def __init__(self, req):
+            self._req = req
+            self._skill_like_raw_tool_set: compat.ToolSet | None = None
+            self._done = False
+
+        async def reset(self):
+            self._skill_like_raw_tool_set = self._req.func_tool
+            self._req.func_tool = compat.ToolSet(
+                [
+                    compat.FunctionTool(name=t.name, description="light", parameters={})
+                    for t in self._skill_like_raw_tool_set.tools
+                ]
+            )
+
+        def done(self):
+            return self._done
+
+        async def step(self):
+            assert self._skill_like_raw_tool_set is not None
+            observed.append(
+                (
+                    [t.name for t in self._req.func_tool.tools],
+                    [t.name for t in self._skill_like_raw_tool_set.tools],
+                    self._req.prompt,
+                )
+            )
+            self._done = True
+            if False:
+                yield
+
+        def get_final_llm_resp(self):
+            return SimpleNamespace(completion_text="转述完成")
+
+        def request_stop(self):
+            self._done = True
+
+    class _FakeCronEvent:
+        def __init__(self, **kwargs):
+            self._has_send_oper = False
+
+    @asynccontextmanager
+    async def _fake_lock(_umo):
+        yield
+
+    async def _fake_build_main_agent(*, event, plugin_context, config, req, apply_reset: bool = True):
+        req.func_tool = _sample_tools()
+        runner = _SkillsLikeRunner(req)
+        reset_coro = runner.reset()
+        if apply_reset:
+            await reset_coro
+            return SimpleNamespace(agent_runner=runner, provider_request=req, reset_coro=None)
+        return SimpleNamespace(agent_runner=runner, provider_request=req, reset_coro=reset_coro)
+
+    async def _fake_persist(conv_mgr, *, event, req, summary_note):
+        conv_obj.history = json.dumps([{"role": "assistant", "content": summary_note}])
+
+    monkeypatch.setattr(
+        "astrbot_plugin_maid_agent.main.resolve_legacy_relay_api",
+        lambda: {
+            "MainAgentBuildConfig": lambda **kw: SimpleNamespace(**kw),
+            "build_main_agent": _fake_build_main_agent,
+            "CronMessageEvent": _FakeCronEvent,
+            "persist_agent_history": _fake_persist,
+            "SendMessageToUserTool": _FakeSendTool,
+            "MessageSession": SimpleNamespace(
+                from_str=lambda u: SimpleNamespace(message_type="FriendMessage")
+            ),
+            "ProviderRequest": lambda: SimpleNamespace(
+                conversation=None, contexts=[], prompt="", func_tool=None
+            ),
+            "active_event_registry": SimpleNamespace(
+                register=Mock(), register_agent_stop_callback=Mock(), unregister=Mock()
+            ),
+            "session_lock_manager": SimpleNamespace(acquire_lock=_fake_lock),
+        },
+    )
+
+    ctx = SimpleNamespace(
+        conversation_manager=_FakeConvMgr(),
+        get_llm_tool_manager=lambda: SimpleNamespace(get_builtin_tool=lambda cls: cls()),
+        get_config=lambda umo=None: {
+            "agent_runner": {"config": {"misc": {"tool_call_timeout": 30}}},
+            "provider_settings": {"tool_schema_mode": "skills_like"},
+        },
+        send_message=AsyncMock(return_value=True),
+    )
+    # Start with stale hide_native_tools=False, then update stored config to hide_native_tools=True.
+    plugin, db = _make_plugin(
+        tmp_path,
+        config=MaidModeConfig(hide_native_tools=False, hide_transfer_tools=True),
+        ctx=ctx,
+    )
+    plugin._patch_llm_tool_schemas = Mock()
+    plugin.config = {
+        "hide_native_tools": True,
+        "hide_transfer_tools": True,
+        "native_tool_whitelist": [],
+    }
+    try:
+        task = {
+            "taskId": "t429-sync",
+            "umo": "qq:FriendMessage:429",
+            "conversationId": "cid-429",
+            "epoch": 1,
+            "description": "同步配置",
+        }
+        report = {"state": "ready", "summary": "结果 OK"}
+
+        # (1) Synced hide_native_tools=True with empty whitelist strips web_search & send_message_to_user
+        #     from BOTH advertised schema and raw skills_like lookup, and omits send_message_to_user from prompt.
+        assert await plugin._relay_report(task, report, "result", "key-429-hide") is True
+        adv_1, raw_1, prompt_1 = observed[-1]
+        assert adv_1 == ["maid_agent", "maid_send_message"]
+        assert raw_1 == ["maid_agent", "maid_send_message"]
+        assert "send_message_to_user" not in prompt_1
+        assert "不要调用任何工具" in prompt_1
+
+        # (2) Updating stored config back to hide_native_tools=False restores web_search & send_message_to_user
+        #     in both views and restores the media-tool prompt guidance.
+        plugin.config = {
+            "hide_native_tools": False,
+            "hide_transfer_tools": True,
+            "native_tool_whitelist": [],
+        }
+        assert await plugin._relay_report(task, report, "result", "key-429-show") is True
+        adv_2, raw_2, prompt_2 = observed[-1]
+        expected_show = ["maid_agent", "maid_send_message", "web_search", "send_message_to_user"]
+        assert adv_2 == expected_show
+        assert raw_2 == expected_show
+        assert "send_message_to_user" in prompt_2
     finally:
         db.close()
 
@@ -382,5 +572,53 @@ async def test_v430_relay_turn_syncs_updated_config_from_store(tmp_path):
         ]
         assert DISPATCH_GUIDE in relay_req.system_prompt
         assert "r-sync" in relay_req.system_prompt
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_v430_relay_prompt_omits_send_message_to_user_when_hidden_by_default(tmp_path):
+    """Under default hide_native_tools=True + empty whitelist, v4.30 relay prompt must not reference unavailable send_message_to_user."""
+    plugin, db = _make_plugin(
+        tmp_path,
+        config=MaidModeConfig(
+            hide_native_tools=True,
+            hide_transfer_tools=True,
+            native_tool_whitelist=(),
+            dispatch_rules=(),
+        ),
+    )
+    try:
+        note = {
+            "epoch": 1,
+            "conversation_id": "cid-1",
+            "summary": "[管家任务通知] 完成",
+            "instruction": "请用自己的口吻简短转述管家的报告，不要复述中间过程。",
+        }
+        relay_event = SimpleNamespace(
+            unified_msg_origin="qq:FriendMessage:1",
+            platform_meta=SimpleNamespace(support_proactive_message=True),
+            get_extra=lambda key, default=None: (
+                {"maid_notification": note} if key == "agent_metadata" else default
+            ),
+            stop_event=Mock(),
+        )
+        relay_req = SimpleNamespace(
+            contexts=[{"role": "user", "content": "hi"}],
+            extra_user_content_parts=[],
+            func_tool=_sample_tools(),
+            system_prompt="Base Persona Prompt",
+        )
+        await plugin._on_main_llm_request(relay_event, relay_req)
+
+        assert [t.name for t in relay_req.func_tool.tools] == [
+            "maid_agent",
+            "maid_send_message",
+        ]
+        assert len(relay_req.extra_user_content_parts) == 1
+        text, is_temp = _part_text_and_temp(relay_req.extra_user_content_parts[0])
+        assert is_temp is True
+        assert "send_message_to_user" not in text
+        assert "不要调用任何工具" in text
     finally:
         db.close()

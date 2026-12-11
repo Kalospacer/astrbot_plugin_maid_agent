@@ -322,3 +322,65 @@ async def test_v429_relay_does_not_preseed_single_tool_and_keeps_canonical_tool_
         assert "不要调用与转述无关的其他工具" in observed_prompts[0]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_v430_relay_turn_syncs_updated_config_from_store(tmp_path):
+    """Relay turns must sync updated store config so tools & system_prompt stay aligned with normal turns."""
+    plugin, db = _make_plugin(
+        tmp_path,
+        config=MaidModeConfig(
+            hide_native_tools=False,
+            hide_transfer_tools=True,
+            native_tool_whitelist=("send_message_to_user",),
+            dispatch_rules=(),
+        ),
+    )
+    plugin._patch_llm_tool_schemas = Mock()
+    # User updated settings while a relay report was already queued
+    plugin.config = {
+        "hide_native_tools": True,
+        "hide_transfer_tools": True,
+        "native_tool_whitelist": ["send_message_to_user"],
+        "dispatch_rules": [
+            {
+                "id": "r-sync",
+                "name": "动态规则",
+                "instruction": "查最新资料时派发",
+                "enabled": True,
+            }
+        ],
+    }
+    try:
+        note = {
+            "epoch": 1,
+            "conversation_id": "cid-1",
+            "summary": "[管家任务通知] 完成",
+            "instruction": "请简短转述管家的报告。",
+        }
+        relay_event = SimpleNamespace(
+            unified_msg_origin="qq:FriendMessage:1",
+            platform_meta=SimpleNamespace(support_proactive_message=True),
+            get_extra=lambda key, default=None: (
+                {"maid_notification": note} if key == "agent_metadata" else default
+            ),
+            stop_event=Mock(),
+        )
+        relay_req = SimpleNamespace(
+            contexts=[{"role": "user", "content": "hi"}],
+            extra_user_content_parts=[],
+            func_tool=_sample_tools(),
+            system_prompt="Base Persona Prompt",
+        )
+        await plugin._on_main_llm_request(relay_event, relay_req)
+
+        # Updated hide_native_tools=True stripped web_search, and updated dispatch_rules injected guide
+        assert [t.name for t in relay_req.func_tool.tools] == [
+            "maid_agent",
+            "maid_send_message",
+            "send_message_to_user",
+        ]
+        assert DISPATCH_GUIDE in relay_req.system_prompt
+        assert "r-sync" in relay_req.system_prompt
+    finally:
+        db.close()

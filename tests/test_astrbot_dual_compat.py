@@ -1115,6 +1115,16 @@ def test_whitelist_menu_keeps_saved_registered_and_native_tools():
         if not is_v430:
             assert "legacy_builtin_tool" in options
 
+        # Subsequent settings_schema() refresh without request_tools must preserve request-discovered tools
+        # while still honoring maid tool exclusions.
+        from astrbot_plugin_maid_agent.main import _ConfigHolder
+
+        schema = _ConfigHolder(plugin).settings_schema()
+        schema_options = schema["properties"]["native_tool_whitelist"]["options"]
+        assert "req_extra_tool" in schema_options
+        assert "maid_agent" not in schema_options
+        assert "maid_deliver_file" not in schema_options
+
     # Unset computer_use_runtime defaults identically to "none" in both collector and builder.
     plugin_default = object.__new__(MaidAgent)
     plugin_default.context = SimpleNamespace(
@@ -1434,15 +1444,15 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
     task = {"taskId": "t1", "umo": "qq:FriendMessage:1", "conversationId": "cid-1", "epoch": 1, "description": "查资料"}
     report = {"state": "ready", "summary": "已查完"}
 
-    # (a) Tool output takes precedence over reply output; unrelated UMO filtered out;
-    #     run_turn receives the exact task UMO, conversation ID, and send_to_user=False.
+    # (a) Duplicate-text reply is deduplicated when tool already sent the same text; unrelated UMO
+    #     filtered out; run_turn receives exact task UMO, conversation ID, and send_to_user=False.
     sent: list = []
 
     class _FakeRunSuccess:
         async def events(self):
             yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="other:FriendMessage:2", source="tool", content="ignore"))
-            yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="reply", content="plain-reply"))
-            yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="tool-media"))
+            yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="reply", content="report-summary"))
+            yield SimpleNamespace(type="output.ready", payload=SimpleNamespace(target_umo="qq:FriendMessage:1", source="tool", content="report-summary"))
 
         async def result(self):
             return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
@@ -1460,8 +1470,100 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         assert run_turn_kwargs["umo"] == task["umo"]
         assert run_turn_kwargs["conversation_id"] == task["conversationId"]
         assert run_turn_kwargs["send_to_user"] is False
-        assert sent == [("qq:FriendMessage:1", "CHAIN:tool-media")]
+        assert sent == [("qq:FriendMessage:1", "CHAIN:report-summary")]
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-1",)).fetchone() is not None
+
+        # (a2) File-only tool output does NOT discard the separate report reply text;
+        #      text-only replies without tool outputs also remain intact.
+        sent_file_and_reply: list = []
+
+        class _FakeRunFileToolPlusReply:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="tool",
+                        content=[{"type": "file", "path": "/tmp/chart.png"}],
+                    ),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="reply",
+                        content=[{"type": "plain", "text": "管家询问：是否继续部署？"}],
+                    ),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunFileToolPlusReply())
+        ctx.send_message = AsyncMock(side_effect=lambda umo, chain: sent_file_and_reply.append((umo, chain)) or True)
+        assert await plugin._relay_report(task, report, "question", "key-file-and-reply") is True
+        assert sent_file_and_reply == [
+            ("qq:FriendMessage:1", "CHAIN:[{'type': 'file', 'path': '/tmp/chart.png'}]"),
+            ("qq:FriendMessage:1", "CHAIN:[{'type': 'plain', 'text': '管家询问：是否继续部署？'}]"),
+        ]
+
+        # (a3) Tool output containing both file and the same reply text deduplicates the reply.
+        sent_dedup_combo: list = []
+
+        class _FakeRunToolTextAndFilePlusSameReply:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="tool",
+                        content=[
+                            {"type": "plain", "text": "管家已完成图表生成。\n请查收附件。"},
+                            {"type": "file", "path": "/tmp/chart.png"},
+                        ],
+                    ),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="reply",
+                        content=[{"type": "plain", "text": "管家已完成图表生成。 请查收附件。"}],
+                    ),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunToolTextAndFilePlusSameReply())
+        ctx.send_message = AsyncMock(side_effect=lambda umo, chain: sent_dedup_combo.append((umo, chain)) or True)
+        assert await plugin._relay_report(task, report, "result", "key-tool-text-dedup") is True
+        assert len(sent_dedup_combo) == 1
+        assert "chart.png" in sent_dedup_combo[0][1]
+
+        # (a4) Text-only reply path (no tool outputs) delivers the reply unchanged.
+        sent_text_only: list = []
+
+        class _FakeRunReplyOnly:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="reply",
+                        content=[{"type": "plain", "text": "纯文本转述完成"}],
+                    ),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunReplyOnly())
+        ctx.send_message = AsyncMock(side_effect=lambda umo, chain: sent_text_only.append((umo, chain)) or True)
+        assert await plugin._relay_report(task, report, "result", "key-reply-only") is True
+        assert sent_text_only == [
+            ("qq:FriendMessage:1", "CHAIN:[{'type': 'plain', 'text': '纯文本转述完成'}]")
+        ]
 
         # (b) FAILED turn raises RuntimeError so EffectQueue retries instead of swallowing
         class _FakeRunFailed:
@@ -1969,8 +2071,29 @@ async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_p
         assert startup_cancelled["value"] is True
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-startup-timeout",)).fetchone() is None
 
-        # (b) Shared deadline: slow startup leaves only remaining budget for collection.
+        # (b) Shared deadline with controlled clock: lookup + startup + collection share ONE 80ms
+        #     budget (distinguishing remaining 30ms collection budget from a fresh 80ms timeout).
         collect_cancelled = {"value": False}
+        fake_now = [100.0]
+        monkeypatch.setattr("astrbot_plugin_maid_agent.main._relay_monotonic", lambda: fake_now[0])
+
+        real_wait_for = asyncio.wait_for
+        real_wait = asyncio.wait
+        lookup_timeouts: list[float | None] = []
+        wait_timeouts: list[tuple[str, float | None]] = []
+
+        async def _spy_wait_for(aw, timeout=None):
+            lookup_timeouts.append(timeout)
+            return await real_wait_for(aw, timeout=timeout)
+
+        async def _spy_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+            names = sorted(t.get_name() for t in fs if isinstance(t, asyncio.Task))
+            label = names[0] if names else "unknown"
+            wait_timeouts.append((label, timeout))
+            return await real_wait(fs, timeout=timeout, return_when=return_when)
+
+        monkeypatch.setattr("astrbot_plugin_maid_agent.main.asyncio.wait_for", _spy_wait_for)
+        monkeypatch.setattr("astrbot_plugin_maid_agent.main.asyncio.wait", _spy_wait)
 
         class _SlowCollectRun:
             async def events(self):
@@ -1983,18 +2106,54 @@ async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_p
             async def cancel(self):
                 collect_cancelled["value"] = True
 
-        async def _slow_startup(**_kw):
-            await asyncio.sleep(0.05)
+        async def _lookup_20ms(_umo):
+            fake_now[0] += 0.02
+            return "cid-10"
+
+        async def _startup_30ms(**_kw):
+            fake_now[0] += 0.03
             return _SlowCollectRun()
 
         plugin._relay_turn_timeout_s = 0.08
-        ctx.agent.run_turn = AsyncMock(side_effect=_slow_startup)
-        t1 = asyncio.get_running_loop().time()
+        ctx.conversation_manager.get_curr_conversation_id = AsyncMock(side_effect=_lookup_20ms)
+        ctx.agent.run_turn = AsyncMock(side_effect=_startup_30ms)
         with pytest.raises(TimeoutError, match="超时"):
             await plugin._relay_report(task, report, "result", "key-shared-deadline")
-        elapsed_shared = asyncio.get_running_loop().time() - t1
-        assert elapsed_shared < 0.5
         assert collect_cancelled["value"] is True
+        assert len(lookup_timeouts) == 1
+        assert lookup_timeouts[0] == pytest.approx(0.08)
+        start_budgets = [t for name, t in wait_timeouts if "maid-relay-start-" in name]
+        collect_budgets = [t for name, t in wait_timeouts if "maid-relay-collect-" in name]
+        assert len(start_budgets) == 1 and start_budgets[0] == pytest.approx(0.06)
+        assert len(collect_budgets) == 1 and collect_budgets[0] == pytest.approx(0.03)
+
+        # (b2) Stalled first get_curr_conversation_id() (e.g. held selection lock) times out under
+        #      the shared deadline before run_turn() is ever called.
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            "astrbot_plugin_maid_agent.main.resolve_agent_turn_api",
+            lambda: (lambda text: {"plain": text}, _Status, lambda content: f"CHAIN:{content}"),
+        )
+        lookup_cancelled = {"value": False}
+
+        async def _stalled_lookup(_umo):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                lookup_cancelled["value"] = True
+                raise
+
+        plugin._relay_turn_timeout_s = 0.05
+        ctx.conversation_manager.get_curr_conversation_id = AsyncMock(side_effect=_stalled_lookup)
+        ctx.agent.run_turn = AsyncMock(side_effect=AssertionError("must not start run_turn when lookup stalls"))
+        with pytest.raises(TimeoutError, match="超时"):
+            await plugin._relay_report(task, report, "result", "key-lookup-timeout")
+        assert lookup_cancelled["value"] is True
+        ctx.agent.run_turn.assert_not_called()
+        assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-lookup-timeout",)).fetchone() is None
+
+        # Restore normal conversation lookup for (c).
+        ctx.conversation_manager.get_curr_conversation_id = AsyncMock(return_value="cid-10")
 
         # (c) Caller cancellation while awaiting run_turn() cancels startup cleanly without a handle.
         entered_start = asyncio.Event()
@@ -2237,3 +2396,262 @@ async def test_relay_v430_persisted_output_components_roundtrip_and_v1_db_upgrad
         assert db2.execute("SELECT 1 FROM relay_batches WHERE key = ?", ("key-real-rt",)).fetchone() is None
     finally:
         db2.close()
+
+
+@pytest.mark.asyncio
+async def test_session_create_validates_worker_persona_and_preset_select_rechecks_allowlist(tmp_path):
+    """session_create runs exact no-fallback worker validation; both RPCs close allowlist TOCTOU."""
+    db = Database(tmp_path / "session_create_validate.sqlite")
+    store = SessionStore(tmp_path, db)
+    mux = SimpleNamespace(publish=Mock())
+    host = SimpleNamespace(publish=Mock())
+    try:
+        valid_butler = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="butler",
+            config={"persona": {"tools": []}},
+        )
+        valid_research = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="research",
+            config={"persona": {"tools": []}},
+        )
+        missing_persona = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="ghost_maid",
+            config={"persona": {"persona_id": "deleted_persona"}},
+        )
+        migrated_broken = _FakeStoredConfig(
+            config_id=str(uuid5(NAMESPACE_URL, "astrbot:agent-config:migrated_maid")),
+            name="migrated_maid",
+            config={"persona": {"persona_id": ""}},
+        )
+        cfg_store = _FakeAgentConfigStore(
+            [valid_butler, valid_research, missing_persona, migrated_broken]
+        )
+        ctx = _v430_context(cfg_store, personas={})
+        registry = DriverRegistry(
+            ctx,
+            store,
+            mux,
+            host,
+            MaidModeConfig(
+                default_agent_name="butler",
+                allowed_agent_names=["butler", "research", "ghost_maid", "migrated_maid", "vanished"],
+            ),
+        )
+        api = ApiProxy(store=store, registry=registry, config_holder=SimpleNamespace())
+
+        # (1) session_create rejects missing-persona worker before creating any session.
+        with pytest.raises(RpcError) as ghost_exc:
+            await api.session_create({"agentPreset": "ghost_maid"})
+        assert ghost_exc.value.code == "agent-preset-invalid"
+        assert "人格不存在" in ghost_exc.value.message
+        assert store.list_session_ids() == []
+
+        # (2) session_create rejects migrated worker with no persona/tools.
+        with pytest.raises(RpcError) as migrated_exc:
+            await api.session_create({"agentPreset": "migrated_maid"})
+        assert migrated_exc.value.code == "agent-preset-invalid"
+        assert store.list_session_ids() == []
+
+        # (3) session_create rejects missing worker without silently falling back to default_agent_name.
+        with pytest.raises(RpcError) as missing_exc:
+            await api.session_create({"agentPreset": "vanished"})
+        assert missing_exc.value.code == "agent-preset-not-found"
+        assert store.list_session_ids() == []
+
+        # (4) Valid preset creates session normally.
+        created = await api.session_create({"agentPreset": "butler"})
+        assert created["agentPreset"] == "butler"
+        sid = created["sessionId"]
+        assert store.exists(sid)
+
+        # (5) preset_select TOCTOU: removing preset from allowed_agent_names while resolve_worker awaits rejects save.
+        val_entered = asyncio.Event()
+        val_release = asyncio.Event()
+        calls = {"n": 0}
+
+        async def _paused_list():
+            calls["n"] += 1
+            if calls["n"] == 2:
+                val_entered.set()
+                await val_release.wait()
+            return [valid_butler, valid_research]
+
+        cfg_store.list = _paused_list
+        select_task = asyncio.create_task(
+            api.preset_select({"sessionId": sid, "agentPreset": "research"})
+        )
+        try:
+            await asyncio.wait_for(val_entered.wait(), timeout=2.0)
+            registry.config = MaidModeConfig(
+                default_agent_name="butler",
+                allowed_agent_names=["butler"],
+            )
+            val_release.set()
+            with pytest.raises(RpcError) as toctou_exc:
+                await select_task
+            assert toctou_exc.value.code == "agent-preset-not-allowed"
+            assert store.log(sid).load_meta()["agentName"] == "butler"
+            assert (store.log(sid).load_header() or {}).get("agentPreset") == "butler"
+            assert registry.driver(sid).agent_name == "butler"
+        finally:
+            val_release.set()
+            if not select_task.done():
+                select_task.cancel()
+                await asyncio.gather(select_task, return_exceptions=True)
+
+        # (6) session_create TOCTOU: removing preset from allowlist during resolve_worker rejects creation.
+        create_entered = asyncio.Event()
+        create_release = asyncio.Event()
+
+        async def _paused_create_list():
+            create_entered.set()
+            await create_release.wait()
+            return [valid_butler, valid_research]
+
+        cfg_store.list = _paused_create_list
+        registry.config = MaidModeConfig(
+            default_agent_name="butler",
+            allowed_agent_names=["butler", "research"],
+        )
+        create_task = asyncio.create_task(api.session_create({"agentPreset": "research"}))
+        try:
+            await asyncio.wait_for(create_entered.wait(), timeout=2.0)
+            registry.config = MaidModeConfig(
+                default_agent_name="butler",
+                allowed_agent_names=["butler"],
+            )
+            create_release.set()
+            with pytest.raises(RpcError) as create_toctou_exc:
+                await create_task
+            assert create_toctou_exc.value.code == "agent-preset-not-allowed"
+            assert store.list_session_ids() == [sid]
+        finally:
+            create_release.set()
+            if not create_task.done():
+                create_task.cancel()
+                await asyncio.gather(create_task, return_exceptions=True)
+    finally:
+        db.close()
+
+
+def test_database_init_ddl_failure_releases_connection_and_lock(tmp_path, monkeypatch):
+    """If Database.__init__ DDL fails (e.g. disk full), both connection and .lock are closed before re-raising."""
+    import sqlite3
+
+    db_path = tmp_path / "ddl_fail.sqlite"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        "BEGIN;"
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, header TEXT NOT NULL, meta TEXT NOT NULL);"
+        "CREATE TABLE receipts (id TEXT PRIMARY KEY, at INTEGER NOT NULL);"
+        "PRAGMA user_version = 1;"
+        "COMMIT;"
+    )
+    raw.close()
+
+    real_connect = sqlite3.connect
+
+    class _FailingConnWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+            self.closed = False
+
+        def execute(self, sql, *args, **kwargs):
+            if "CREATE TABLE IF NOT EXISTS relay_batches" in sql:
+                raise sqlite3.OperationalError("database or disk is full")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def executescript(self, sql):
+            return self._inner.executescript(sql)
+
+        def close(self):
+            self.closed = True
+            return self._inner.close()
+
+    created_wrappers: list[_FailingConnWrapper] = []
+
+    def _connect_with_ddl_failure(*args, **kwargs):
+        wrapper = _FailingConnWrapper(real_connect(*args, **kwargs))
+        created_wrappers.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr("astrbot_plugin_maid_agent.harness.db.sqlite3.connect", _connect_with_ddl_failure)
+
+    # Keep caught exception alive so traceback retains the failed Database instance frame.
+    caught: Exception | None = None
+    try:
+        Database(db_path)
+    except sqlite3.OperationalError as exc:
+        caught = exc
+
+    assert caught is not None
+    assert "disk is full" in str(caught)
+    assert len(created_wrappers) == 1
+    assert created_wrappers[0].closed is True
+
+    # Restore normal sqlite3.connect and verify immediate retry acquires lock & upgrades cleanly.
+    monkeypatch.undo()
+    db_retry = Database(db_path)
+    try:
+        row = db_retry.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='relay_batches'"
+        ).fetchone()
+        assert row == ("relay_batches",)
+    finally:
+        db_retry.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_v430_file_only_real_output_component_keeps_reply_text(tmp_path):
+    """Real AstrBot 4.30 FileOutput tool output + PlainOutput reply delivers both without dropping text."""
+    try:
+        from astrbot.core.agent.output import FileOutput, PathMedia, PlainOutput
+    except ModuleNotFoundError as exc:
+        if compat._is_missing_module_error(exc, "astrbot.core.agent.output"):
+            pytest.skip("AstrBot <=4.29 无 OutputComponent 模型")
+        raise
+
+    _, turn_status, _ = compat.resolve_agent_turn_api()
+    task = {"taskId": "t-file", "umo": "qq:FriendMessage:13", "conversationId": "cid-13", "epoch": 1, "description": "生成文件"}
+    report = {"state": "ready", "summary": "已生成"}
+
+    class _FileOnlyToolPlusReplyRun:
+        async def events(self):
+            yield SimpleNamespace(
+                type="output.ready",
+                payload=SimpleNamespace(
+                    target_umo="qq:FriendMessage:13",
+                    source="tool",
+                    content=(FileOutput(source=PathMedia(path="/tmp/report.pdf"), name="report.pdf"),),
+                ),
+            )
+            yield SimpleNamespace(
+                type="output.ready",
+                payload=SimpleNamespace(
+                    target_umo="qq:FriendMessage:13",
+                    source="reply",
+                    content=(PlainOutput(text="管家已经生成好报告，请问还需要补充其他数据吗？"),),
+                ),
+            )
+
+        async def result(self):
+            return SimpleNamespace(status=turn_status.COMPLETED, error=None, reason="completed")
+
+    sent_chains: list = []
+    ctx = SimpleNamespace(
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-13")),
+        agent=SimpleNamespace(run_turn=AsyncMock(return_value=_FileOnlyToolPlusReplyRun())),
+        send_message=AsyncMock(side_effect=lambda _umo, chain: sent_chains.append(chain) or True),
+    )
+    plugin, db = _make_relay_plugin(tmp_path, ctx)
+    try:
+        assert await plugin._relay_report(task, report, "question", "key-real-file-reply") is True
+        assert len(sent_chains) == 2
+        assert sent_chains[0].get_plain_text() == ""
+        assert len(sent_chains[0].chain) == 1
+        assert sent_chains[1].get_plain_text() == "管家已经生成好报告，请问还需要补充其他数据吗？"
+    finally:
+        db.close()

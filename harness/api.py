@@ -134,12 +134,62 @@ class ApiProxy:
                 break
         return {"items": items, "hasMore": False}
 
+    def _ensure_preset_allowed(self, preset: str) -> None:
+        if preset not in getattr(self.registry.config, "allowed_agent_names", ()):
+            raise RpcError(
+                "agent-preset-not-allowed",
+                f"Agent 不在允许列表: {preset}",
+                {"agentPreset": preset},
+            )
+
+    async def _validate_worker_preset(
+        self,
+        preset: str,
+        *,
+        available: list[str] | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        """Validate `preset` against its exact runnable worker/persona without fallback."""
+        from ..astrbot_compat import (
+            WorkerConfigError,
+            WorkerNotFoundError,
+            resolve_worker,
+        )
+
+        not_found_data: dict = {"agentPreset": preset}
+        if available is not None:
+            not_found_data["available"] = available
+        invalid_data: dict = {"agentPreset": preset}
+        if session_id is not None:
+            invalid_data["sessionId"] = session_id
+
+        try:
+            _, resolved_name = await resolve_worker(
+                self.registry.context,
+                preset,
+                fallback_agent_name=None,
+            )
+        except WorkerNotFoundError as exc:
+            raise RpcError("agent-preset-not-found", str(exc), not_found_data) from exc
+        except WorkerConfigError as exc:
+            raise RpcError("agent-preset-invalid", str(exc), invalid_data) from exc
+
+        if resolved_name.strip() != preset.strip():
+            raise RpcError(
+                "agent-preset-not-found",
+                f"未知的 agent 组合: {preset}",
+                not_found_data,
+            )
+        return resolved_name.strip()
+
     async def session_create(self, payload: dict) -> dict:
         preset = str(payload.get("agentPreset") or "").strip()
         if not preset:
             raise RpcError("agent-preset-required", "控制台任务必须显式选择 Agent。", {})
-        if preset not in getattr(self.registry.config, "allowed_agent_names", ()):
-            raise RpcError("agent-preset-not-allowed", f"Agent 不在允许列表: {preset}", {"agentPreset": preset})
+        self._ensure_preset_allowed(preset)
+        await self._validate_worker_preset(preset)
+        # Recheck allowlist after awaiting worker/persona resolution so concurrent settings updates apply.
+        self._ensure_preset_allowed(preset)
         umo = DASHBOARD_UMO
         sender_id = "dashboard"
         session_id = new_session_id()
@@ -515,14 +565,8 @@ class ApiProxy:
         return {"presets": await self._preset_entries(), "authorable": False, "hasDocument": False}
 
     async def preset_select(self, payload: dict) -> dict:
-        from ..astrbot_compat import (
-            WorkerConfigError,
-            WorkerNotFoundError,
-            resolve_worker,
-        )
-
         session_id = str(payload.get("sessionId") or "")
-        preset = str(payload.get("agentPreset") or "")
+        preset = str(payload.get("agentPreset") or "").strip()
         log = self._require_session(session_id)
 
         def _ensure_session_unlocked() -> None:
@@ -535,40 +579,23 @@ class ApiProxy:
 
         _ensure_session_unlocked()
         entries = await self._preset_entries()
-        if not preset or preset not in {entry["id"] for entry in entries}:
+        available = [e["id"] for e in entries]
+        if not preset or preset not in set(available):
             raise RpcError(
                 "agent-preset-not-found",
                 f"未知的 agent 组合: {preset}",
-                {"agentPreset": preset, "available": [e["id"] for e in entries]},
+                {"agentPreset": preset, "available": available},
             )
-        try:
-            _, resolved_name = await resolve_worker(
-                self.registry.context,
-                preset,
-                fallback_agent_name=None,
-            )
-        except WorkerNotFoundError as exc:
-            raise RpcError(
-                "agent-preset-not-found",
-                str(exc),
-                {"agentPreset": preset, "available": [e["id"] for e in entries]},
-            ) from exc
-        except WorkerConfigError as exc:
-            raise RpcError(
-                "agent-preset-invalid",
-                str(exc),
-                {"sessionId": session_id, "agentPreset": preset},
-            ) from exc
-        if resolved_name.strip() != preset.strip():
-            raise RpcError(
-                "agent-preset-not-found",
-                f"未知的 agent 组合: {preset}",
-                {"agentPreset": preset, "available": [e["id"] for e in entries]},
-            )
-        # Recheck that the session still exists and remains unlocked after awaiting
-        # store.list() / resolve_worker(), so concurrent session_delete / session_prompt cannot race.
+        await self._validate_worker_preset(
+            preset,
+            available=available,
+            session_id=session_id,
+        )
+        # Recheck session existence, lock state, and allowlist after awaiting
+        # store.list() / resolve_worker(), so concurrent delete / prompt / settings updates cannot race.
         log = self._require_session(session_id)
         _ensure_session_unlocked()
+        self._ensure_preset_allowed(preset)
         log.update_meta(agentName=preset)
         header = log.load_header() or {}
         header["agentPreset"] = preset

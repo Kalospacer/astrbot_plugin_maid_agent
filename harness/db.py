@@ -90,23 +90,27 @@ class Database:
             self._lock_handle.close()
             raise RuntimeError(f"数据库正被另一个进程使用: {path}") from exc
 
-        self.connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        os.chmod(path, 0o600)
-        self.connection.execute("PRAGMA journal_mode=WAL")
-        self.connection.execute("PRAGMA synchronous=FULL")
-        self._depth = 0
-        self._after_commit: list[Callable[[], None]] = []
+        self.connection: sqlite3.Connection | None = None
+        try:
+            self.connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+            os.chmod(path, 0o600)
+            self.connection.execute("PRAGMA journal_mode=WAL")
+            self.connection.execute("PRAGMA synchronous=FULL")
+            self._depth = 0
+            self._after_commit: list[Callable[[], None]] = []
 
-        version = self.connection.execute("PRAGMA user_version").fetchone()[0]
-        has_tables = self.connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
-        if version == 0 and not has_tables:
-            self.connection.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
-            logger.info("[maid] 数据库已创建: %s (schema %d)", path, SCHEMA_VERSION)
-        elif version != SCHEMA_VERSION:
+            version = self.connection.execute("PRAGMA user_version").fetchone()[0]
+            has_tables = self.connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+            if version == 0 and not has_tables:
+                self.connection.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+                logger.info("[maid] 数据库已创建: %s (schema %d)", path, SCHEMA_VERSION)
+            elif version != SCHEMA_VERSION:
+                raise RuntimeError(f"数据库 schema 版本 {version} 不受支持（需要 {SCHEMA_VERSION}）: {path}")
+            else:
+                self.connection.execute(_RELAY_BATCHES_DDL)
+        except BaseException:
             self.close()
-            raise RuntimeError(f"数据库 schema 版本 {version} 不受支持（需要 {SCHEMA_VERSION}）: {path}")
-        else:
-            self.connection.execute(_RELAY_BATCHES_DDL)
+            raise
 
     def execute(self, sql: str, params: tuple | list = ()) -> sqlite3.Cursor:
         """执行一条语句；不在事务里时立即提交。"""
@@ -143,8 +147,11 @@ class Database:
             self._after_commit.append(callback)
 
     def close(self) -> None:
-        self.connection.close()
-        self._lock_handle.close()
+        try:
+            if self.connection is not None:
+                self.connection.close()
+        finally:
+            self._lock_handle.close()
 
 
 class Later(Exception):

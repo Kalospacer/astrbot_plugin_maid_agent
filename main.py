@@ -94,6 +94,95 @@ RELAY_TURN_TIMEOUT_S = 180.0
 RELAY_CANCEL_TIMEOUT_S = 5.0
 
 
+def _relay_monotonic() -> float:
+    return time.monotonic()
+
+
+def _relay_part_type(part: Any) -> str:
+    if isinstance(part, dict):
+        return str(part.get("type") or "").strip().lower()
+    raw_type = getattr(part, "type", None)
+    return str(getattr(raw_type, "value", raw_type) or "").strip().lower()
+
+
+def _extract_relay_plain_text(content: Any) -> str:
+    """Extract user-visible plain text from a 4.30 OutputReady content payload."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    chunks.append(part)
+            elif _relay_part_type(part) in ("plain", "text"):
+                text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                if isinstance(text, str) and text.strip():
+                    chunks.append(text)
+        return " ".join(chunks)
+    if _relay_part_type(content) in ("plain", "text"):
+        text = content.get("text") if isinstance(content, dict) else getattr(content, "text", None)
+        return text if isinstance(text, str) else ""
+    return ""
+
+
+def _has_non_plain_relay_content(content: Any) -> bool:
+    """Return True when a relay output payload carries media/file or other non-plain components."""
+    if content is None or isinstance(content, str):
+        return False
+    parts = content if isinstance(content, (list, tuple)) else (content,)
+    for part in parts:
+        if isinstance(part, str):
+            continue
+        ptype = _relay_part_type(part)
+        if ptype and ptype not in ("plain", "text", "reasoning"):
+            return True
+    return False
+
+
+def _normalize_relay_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _select_relay_outputs(outputs: list[Any]) -> list[Any]:
+    """Select outputs to deliver for a 4.30 relay turn without dropping text alongside media tools.
+
+    Preserves the text-only path when no tool output exists, keeps non-tool replies alongside
+    attachment-only (or distinct-text) tool outputs, and deduplicates replies whose plain text
+    is already contained in the same-chat tool outputs.
+    """
+    tool_outputs = [item for item in outputs if getattr(item, "source", None) == "tool"]
+    if not tool_outputs:
+        return list(outputs)
+    tool_texts = [
+        norm
+        for item in tool_outputs
+        if (norm := _normalize_relay_text(_extract_relay_plain_text(getattr(item, "content", None))))
+    ]
+    combined_tool_text = " ".join(tool_texts)
+    selected: list[Any] = []
+    for item in outputs:
+        if getattr(item, "source", None) == "tool":
+            selected.append(item)
+            continue
+        content = getattr(item, "content", None)
+        reply_text = _normalize_relay_text(_extract_relay_plain_text(content))
+        has_media = _has_non_plain_relay_content(content)
+        if not reply_text and not has_media:
+            continue
+        if (
+            not has_media
+            and reply_text
+            and tool_texts
+            and (any(reply_text in text for text in tool_texts) or reply_text in combined_tool_text)
+        ):
+            continue
+        selected.append(item)
+    return selected
+
+
 def _escape_sql_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -257,6 +346,7 @@ class MaidAgent(Star):
             self.config.save_config()
         self.maid_mode_config = load_maid_mode_config(self.config, strict=False)
         self._active_asyncio_tasks: set[asyncio.Task] = set()
+        self._observed_request_tools: set[str] = set()
 
         data_root = Path(StarTools.get_data_dir(PLUGIN_DATA_DIR_NAME))
         self.db = Database(data_root / "maid.sqlite")
@@ -635,7 +725,17 @@ class MaidAgent(Star):
     def _collect_available_tool_names(self, request_tools: Any = None) -> list[str]:
         """枚举当前 AstrBot 已注册与原生可用工具名（兼容 4.29 与 4.30+），排除 maid 控制工具。"""
         excluded = MAID_TOOL_NAMES | MAID_WORKER_ONLY_TOOL_NAMES | {MAID_DELIVER_FILE_TOOL_NAME}
-        names: set[str] = set()
+        observed: set[str] | None = getattr(self, "_observed_request_tools", None)
+        if observed is None:
+            observed = set()
+            self._observed_request_tools = observed
+        if request_tools is not None:
+            for tool in getattr(request_tools, "tools", None) or ():
+                tname = str(getattr(tool, "name", "") or "").strip()
+                if tname and tname not in excluded:
+                    observed.add(tname)
+
+        names: set[str] = set(observed)
         try:
             tool_mgr = (
                 self.context.get_llm_tool_manager()
@@ -662,12 +762,6 @@ class MaidAgent(Star):
             send_tool = get_send_message_tool(tool_mgr=tool_mgr)
             if send_tool is not None and getattr(send_tool, "name", None):
                 names.add(str(send_tool.name).strip())
-
-            if request_tools is not None:
-                for tool in getattr(request_tools, "tools", None) or ():
-                    tname = str(getattr(tool, "name", "") or "").strip()
-                    if tname:
-                        names.add(tname)
         except Exception as exc:  # noqa: BLE001
             logger.debug("[maid] 收集可用工具名失败: %s", exc)
 
@@ -1019,12 +1113,33 @@ class MaidAgent(Star):
         PlainInput, TurnStatus, chain_from_content = resolve_agent_turn_api()
         umo, cid = task["umo"], task["conversationId"]
         manager = self.context.conversation_manager
+        timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
+        cancel_timeout_s = float(
+            getattr(self, "_relay_cancel_timeout_s", RELAY_CANCEL_TIMEOUT_S)
+        )
+        deadline = _relay_monotonic() + timeout_s
 
-        async def _is_stale() -> bool:
-            curr_cid = await manager.get_curr_conversation_id(umo)
+        def _remaining_budget() -> float:
+            return max(0.0, deadline - _relay_monotonic())
+
+        async def _is_stale(*, strict_deadline: bool = True) -> bool:
+            wait_budget = (
+                _remaining_budget()
+                if strict_deadline
+                else max(_remaining_budget(), min(max(timeout_s, 0.0), cancel_timeout_s))
+            )
+            if wait_budget <= 0.0:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+            try:
+                curr_cid = await asyncio.wait_for(
+                    manager.get_curr_conversation_id(umo),
+                    timeout=wait_budget,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）") from exc
             return curr_cid != cid or not self.registry.epoch_active(umo, task["epoch"])
 
-        if await _is_stale():
+        if await _is_stale(strict_deadline=True):
             self._record_receipt(key)
             return False
 
@@ -1035,13 +1150,9 @@ class MaidAgent(Star):
             if batch is not None:
                 pending_cache[key] = batch
         if batch is None:
-            timeout_s = float(getattr(self, "_relay_turn_timeout_s", RELAY_TURN_TIMEOUT_S))
-            cancel_timeout_s = float(
-                getattr(self, "_relay_cancel_timeout_s", RELAY_CANCEL_TIMEOUT_S)
-            )
             blocking_cleanup = self._find_unsettled_relay_cleanup(key, umo)
             if blocking_cleanup is not None and not blocking_cleanup.done():
-                wait_budget = min(cancel_timeout_s, max(0.0, timeout_s))
+                wait_budget = min(cancel_timeout_s, _remaining_budget())
                 if wait_budget > 0:
                     await asyncio.wait({blocking_cleanup}, timeout=wait_budget)
                 if not blocking_cleanup.done():
@@ -1054,8 +1165,6 @@ class MaidAgent(Star):
                 if kind == "question"
                 else "请用自己的口吻简短转述管家的报告，不要复述中间过程。"
             )
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout_s
 
             async def _start_run() -> Any:
                 return await self.context.agent.run_turn(
@@ -1096,9 +1205,12 @@ class MaidAgent(Star):
                     with contextlib.suppress(BaseException):
                         await active_collect
 
+            remaining = _remaining_budget()
+            if remaining <= 0.0:
+                raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）")
+
             start_task = asyncio.create_task(_start_run(), name=f"maid-relay-start-{key[:16]}")
             try:
-                remaining = max(0.0, deadline - loop.time())
                 done, _ = await asyncio.wait({start_task}, timeout=remaining)
             except asyncio.CancelledError:
                 await self._run_bounded_relay_cleanup(
@@ -1120,7 +1232,7 @@ class MaidAgent(Star):
                         outputs.append(event.payload)
                 return await run.result()
 
-            remaining = max(0.0, deadline - loop.time())
+            remaining = _remaining_budget()
             if remaining <= 0.0:
                 await self._run_bounded_relay_cleanup(
                     key, umo, _cleanup_run(run, None), cancel_timeout_s
@@ -1155,13 +1267,12 @@ class MaidAgent(Star):
                 self._record_receipt(key)
                 return False
 
-            if await _is_stale():
+            if await _is_stale(strict_deadline=False):
                 self._record_receipt(key)
                 return False
 
             outputs = [item for item in outputs if item.target_umo == umo]
-            # 调用了发送工具时不再发正文，沿用旧转述路径的去重行为。
-            deliver = [item for item in outputs if item.source == "tool"] or outputs
+            deliver = _select_relay_outputs(outputs)
             if not deliver:
                 raise RuntimeError("管家转述主会话未产生可投递到原会话的输出")
             seen_fingerprints: dict[str, int] = {}
@@ -1198,7 +1309,7 @@ class MaidAgent(Star):
                 delivered_any = True
                 continue
             async with self._chat_delivery_lock(umo):
-                if await _is_stale():
+                if await _is_stale(strict_deadline=False):
                     self._record_receipt(key)
                     return delivered_any
                 sent_ok = await guarded_ctx.send_message(umo, chain_from_content(item.content))

@@ -13,7 +13,7 @@ import time
 from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
-from inspect import isawaitable
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -91,10 +91,38 @@ __version__ = "2.1.2"
 RELAY_SUMMARY_CHARS = 600
 RELAY_TURN_TIMEOUT_S = 180.0
 RELAY_CANCEL_TIMEOUT_S = 5.0
-_RELAY_NO_EXTRA_TOOLS_HINT = (
+_RELAY_NO_EXTRA_TOOLS_HINT_WITH_SEND = (
     "本轮仅用于向用户转述上述管家通知，不要调用与转述无关的其他工具或重新派发任务；"
     "直接用正文回复即可，仅在需要附带媒体文件时才调用 send_message_to_user。"
 )
+_RELAY_NO_EXTRA_TOOLS_HINT_NO_TOOLS = (
+    "本轮仅用于向用户转述上述管家通知，不要调用任何工具或重新派发任务；"
+    "直接用正文回复即可。"
+)
+_LEGACY_RELAY_GUIDANCE_WITH_SEND = (
+    "直接把转述写成正文回复即可，正文会自动送达用户；"
+    "不要调用与转述无关的其他工具或重新派发任务，"
+    "仅在需要附带媒体文件时才调用 send_message_to_user。"
+)
+_LEGACY_RELAY_GUIDANCE_NO_TOOLS = (
+    "直接把转述写成正文回复即可，正文会自动送达用户；"
+    "不要调用任何工具或重新派发任务。"
+)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        params = signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == Parameter.VAR_KEYWORD
+        or (
+            param.name == kwarg_name
+            and param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+        )
+        for param in params
+    )
 
 
 def _relay_monotonic() -> float:
@@ -827,19 +855,6 @@ class MaidAgent(Star):
             ):
                 _event.stop_event()
                 return
-            if req.contexts is None:
-                req.contexts = []
-            req.contexts.append({"role": "assistant", "content": note["summary"]})
-            if req.extra_user_content_parts is None:
-                req.extra_user_content_parts = []
-            relay_instruction = str(note.get("instruction") or "").strip()
-            if _RELAY_NO_EXTRA_TOOLS_HINT not in relay_instruction:
-                relay_instruction = (
-                    f"{relay_instruction}\n{_RELAY_NO_EXTRA_TOOLS_HINT}"
-                    if relay_instruction
-                    else _RELAY_NO_EXTRA_TOOLS_HINT
-                )
-            req.extra_user_content_parts.append(make_temp_text_part(relay_instruction))
         self._sync_config_from_store()
         if not is_relay:
             self._refresh_tool_whitelist_schema_options(req.func_tool)
@@ -853,6 +868,29 @@ class MaidAgent(Star):
                 hide_transfer_tools=cfg.hide_transfer_tools,
                 native_tool_whitelist=cfg.native_tool_whitelist,
             )
+        if note is not None:
+            if req.contexts is None:
+                req.contexts = []
+            req.contexts.append({"role": "assistant", "content": note["summary"]})
+            if req.extra_user_content_parts is None:
+                req.extra_user_content_parts = []
+            has_send_tool = bool(
+                req.func_tool is not None
+                and req.func_tool.get_tool("send_message_to_user") is not None
+            )
+            relay_hint = (
+                _RELAY_NO_EXTRA_TOOLS_HINT_WITH_SEND
+                if has_send_tool
+                else _RELAY_NO_EXTRA_TOOLS_HINT_NO_TOOLS
+            )
+            relay_instruction = str(note.get("instruction") or "").strip()
+            if relay_hint not in relay_instruction:
+                relay_instruction = (
+                    f"{relay_instruction}\n{relay_hint}"
+                    if relay_instruction
+                    else relay_hint
+                )
+            req.extra_user_content_parts.append(make_temp_text_part(relay_instruction))
         if (
             self._has_enabled_dispatch_rules()
             and req.func_tool is not None
@@ -1189,7 +1227,7 @@ class MaidAgent(Star):
                             "epoch": task["epoch"],
                             "conversation_id": cid,
                             "summary": self._relay_notice(task, report, kind),
-                            "instruction": instruction + "直接用正文回复，仅附带媒体时调用发送工具。",
+                            "instruction": instruction,
                         }
                     },
                     send_to_user=False,
@@ -1400,6 +1438,30 @@ class MaidAgent(Star):
                 conv = await ctx.conversation_manager.get_conversation(umo, conversation_id)
                 if conv is None:
                     return False
+                self._sync_config_from_store()
+                cfg = self.maid_mode_config
+                send_tool = get_builtin_tool(
+                    SendMessageToUserTool,
+                    tool_mgr=ctx.get_llm_tool_manager(),
+                )
+                send_tool_name = (
+                    str(getattr(send_tool, "name", "") or "").strip()
+                    if send_tool is not None
+                    else ""
+                )
+                send_tool_allowed = bool(
+                    send_tool is not None
+                    and send_tool_name
+                    and (
+                        not cfg.hide_native_tools
+                        or send_tool_name in cfg.native_tool_whitelist
+                    )
+                )
+                initial_guidance = (
+                    _LEGACY_RELAY_GUIDANCE_WITH_SEND
+                    if send_tool_allowed
+                    else _LEGACY_RELAY_GUIDANCE_NO_TOOLS
+                )
                 req = ProviderRequest()
                 req.conversation = conv
                 req.contexts = json.loads(conv.history or "[]")
@@ -1410,12 +1472,7 @@ class MaidAgent(Star):
                     if kind == "question"
                     else "管家上报了任务状态，下面是它的通知。请用你自己的口吻向用户简短转述报告内容，不要展开复述中间过程。"
                 )
-                req.prompt = (
-                    f"{lead}直接把转述写成正文回复即可，正文会自动送达用户；"
-                    "不要调用与转述无关的其他工具或重新派发任务，"
-                    "仅在需要附带媒体文件时才调用 send_message_to_user。\n\n"
-                    f"{summary}"
-                )
+                req.prompt = f"{lead}{initial_guidance}\n\n{summary}"
                 from .toolset_adapter import _load_provider_settings, load_execution_settings
 
                 settings = load_execution_settings(ctx, umo)
@@ -1427,39 +1484,72 @@ class MaidAgent(Star):
                     streaming_response=False,
                     provider_settings=_load_provider_settings(ctx, umo),
                 )
-                result_build = await build_main_agent(event=cron_event, plugin_context=ctx, config=config, req=req)
+                build_kwargs: dict[str, Any] = {
+                    "event": cron_event,
+                    "plugin_context": ctx,
+                    "config": config,
+                    "req": req,
+                }
+                if _callable_accepts_kwarg(build_main_agent, "apply_reset"):
+                    build_kwargs["apply_reset"] = False
+                result_build = await build_main_agent(**build_kwargs)
                 if result_build is None:
                     return False
-                # 沿用主会话一致的工具集顺序与过滤策略，不预置单工具 ToolSet 以保护 KV-Cache。
-                relay_req = result_build.provider_request
-                if relay_req.func_tool is not None:
-                    cfg = self.maid_mode_config
-                    apply_main_tool_policy(
-                        relay_req.func_tool,
-                        hide_native_tools=cfg.hide_native_tools,
-                        hide_transfer_tools=cfg.hide_transfer_tools,
-                        native_tool_whitelist=cfg.native_tool_whitelist,
+                reset_coro = getattr(result_build, "reset_coro", None)
+                reset_awaited = False
+                try:
+                    # 沿用主会话一致的工具集顺序与过滤策略，不预置单工具 ToolSet 以保护 KV-Cache。
+                    # 推迟 runner.reset() 到过滤之后，确保 skills_like 模式下原始可执行工具集与
+                    # 轻量 schema 视图均基于同一份过滤结果派生。
+                    relay_req = result_build.provider_request
+                    if relay_req.func_tool is not None:
+                        apply_main_tool_policy(
+                            relay_req.func_tool,
+                            hide_native_tools=cfg.hide_native_tools,
+                            hide_transfer_tools=cfg.hide_transfer_tools,
+                            native_tool_whitelist=cfg.native_tool_whitelist,
+                        )
+                        for name in MAID_WORKER_ONLY_TOOL_NAMES:
+                            relay_req.func_tool.remove_tool(name)
+                        if (
+                            send_tool_allowed
+                            and send_tool is not None
+                            and relay_req.func_tool.get_tool(send_tool_name) is None
+                        ):
+                            relay_req.func_tool.add_tool(send_tool)
+                    actual_has_send = bool(
+                        send_tool_name
+                        and relay_req.func_tool is not None
+                        and relay_req.func_tool.get_tool(send_tool_name) is not None
                     )
-                    for name in MAID_WORKER_ONLY_TOOL_NAMES:
-                        relay_req.func_tool.remove_tool(name)
-                    send_tool = get_builtin_tool(
-                        SendMessageToUserTool,
-                        tool_mgr=ctx.get_llm_tool_manager(),
+                    final_guidance = (
+                        _LEGACY_RELAY_GUIDANCE_WITH_SEND
+                        if actual_has_send
+                        else _LEGACY_RELAY_GUIDANCE_NO_TOOLS
                     )
                     if (
-                        send_tool is not None
-                        and relay_req.func_tool.get_tool(send_tool.name) is None
-                        and (
-                            not cfg.hide_native_tools
-                            or send_tool.name in cfg.native_tool_whitelist
-                        )
+                        final_guidance != initial_guidance
+                        and isinstance(getattr(relay_req, "prompt", None), str)
                     ):
-                        relay_req.func_tool.add_tool(send_tool)
-                runner = result_build.agent_runner
-                runner_holder["runner"] = runner
-                if cancelled["value"]:
-                    runner.request_stop()
-                    return False
+                        relay_req.prompt = relay_req.prompt.replace(
+                            initial_guidance, final_guidance, 1
+                        )
+                    runner = result_build.agent_runner
+                    runner_holder["runner"] = runner
+                    if cancelled["value"]:
+                        runner.request_stop()
+                        return False
+                    if reset_coro is not None:
+                        reset_awaited = True
+                        await reset_coro
+                    if cancelled["value"]:
+                        runner.request_stop()
+                        return False
+                finally:
+                    if reset_coro is not None and not reset_awaited:
+                        close_fn = getattr(reset_coro, "close", None)
+                        if callable(close_fn):
+                            close_fn()
                 while not runner.done():
                     async for _ in runner.step():
                         pass

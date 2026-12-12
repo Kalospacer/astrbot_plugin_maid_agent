@@ -644,26 +644,100 @@ def _unique_exact_names(raw_names: list[str]) -> list[str]:
     return sorted(name for name, count in counts.items() if count == 1)
 
 
-async def list_worker_names(context: Any) -> list[str]:
-    """List unambiguously selectable enabled worker names across 4.30 and 4.29."""
+def _build_native_worker_spec(
+    context: Any,
+    selected: Any,
+    *,
+    default_persona: str = "",
+) -> WorkerSpec:
+    entry_cfg = getattr(selected, "config", None) or {}
+    persona = entry_cfg.get("persona") if isinstance(entry_cfg.get("persona"), dict) else {}
+    model_cfg = entry_cfg.get("model") if isinstance(entry_cfg.get("model"), dict) else {}
+    persona_id = str(persona.get("persona_id") or "").strip()
+
+    profile = None
+    if persona_id:
+        persona_mgr = getattr(context, "persona_manager", None)
+        getter = getattr(persona_mgr, "get_persona_v3_by_id", None)
+        profile = getter(persona_id) if callable(getter) else None
+        if profile is None:
+            raise WorkerConfigError(f"管家的人格不存在: {persona_id}")
+
+    if profile is not None:
+        tools = profile.get("tools")
+    elif "tools" in persona:
+        tools = persona.get("tools")
+    elif _is_migrated_legacy_worker(selected):
+        # Fail-closed for migrated 4.29->4.30 records whose inline tools were dropped
+        # by AstrBot's migrator and which have no linked persona yet.
+        raise WorkerConfigError(
+            f"管家 {selected.name} 没有可验证的工具配置，请在 AstrBot 关联管家人格"
+        )
+    else:
+        # Native AstrBot 4.30 Dashboard workers created without a persona override omit
+        # ``tools``; run them with an explicit least-privilege empty selection (never None).
+        tools = []
+
+    provider_id = str(model_cfg.get("provider_id") or "").strip() or None
+    system_prompt = (
+        (profile.get("prompt") if profile is not None else None)
+        or persona.get("system_prompt")
+        or default_persona
+    )
+    begin_dialogs = (
+        list(profile.get("_begin_dialogs_processed") or [])
+        if profile is not None
+        else []
+    )
+    return WorkerSpec(
+        name=selected.name,
+        provider_id=provider_id,
+        system_prompt=str(system_prompt or ""),
+        tools=tools,
+        begin_dialogs=begin_dialogs,
+    )
+
+
+async def discover_worker_names(context: Any) -> tuple[list[str], list[str]]:
+    """Return ``(all_unique_names, selectable_valid_names)`` in a single store read.
+
+    Storage/read errors propagate to callers instead of being masked as empty lists.
+    """
     store = get_agent_config_store(context)
     if store is not None:
         entries = await store.list()
-        raw_names = [
-            str(getattr(entry, "name", "") or "").strip()
-            for entry in entries
-            if getattr(entry, "runtime", "") == "astrbot"
-            and getattr(entry, "enabled", False)
-            and str(getattr(entry, "name", "") or "").strip()
-        ]
-        return _unique_exact_names(raw_names)
+        enabled_by_name: dict[str, list[Any]] = {}
+        for entry in entries:
+            if getattr(entry, "runtime", "") != "astrbot" or not getattr(entry, "enabled", False):
+                continue
+            name = str(getattr(entry, "name", "") or "").strip()
+            if not name:
+                continue
+            enabled_by_name.setdefault(name, []).append(entry)
+
+        all_unique = sorted(name for name, items in enabled_by_name.items() if len(items) == 1)
+        valid_unique: list[str] = []
+        for name in all_unique:
+            try:
+                _build_native_worker_spec(context, enabled_by_name[name][0])
+            except WorkerConfigError:
+                continue
+            valid_unique.append(name)
+        return all_unique, valid_unique
 
     raw_names = [
         str(getattr(getattr(handoff, "agent", None), "name", "") or "").strip()
         for handoff in _list_legacy_handoffs(context)
         if str(getattr(getattr(handoff, "agent", None), "name", "") or "").strip()
     ]
-    return _unique_exact_names(raw_names)
+    unique = _unique_exact_names(raw_names)
+    return unique, list(unique)
+
+
+async def list_worker_names(context: Any, *, validate: bool = False) -> list[str]:
+    """List unambiguously selectable enabled worker names across 4.30 and 4.29."""
+    all_unique, valid_unique = await discover_worker_names(context)
+    return valid_unique if validate else all_unique
 
 
 async def ensure_default_worker(
@@ -839,55 +913,12 @@ async def resolve_worker(
     if selected is None:
         raise WorkerNotFoundError(f"未找到可用的子 agent: {agent_name}")
 
-    entry_cfg = getattr(selected, "config", None) or {}
-    persona = entry_cfg.get("persona") if isinstance(entry_cfg.get("persona"), dict) else {}
-    model_cfg = entry_cfg.get("model") if isinstance(entry_cfg.get("model"), dict) else {}
-    persona_id = str(persona.get("persona_id") or "").strip()
-
-    profile = None
-    if persona_id:
-        persona_mgr = getattr(context, "persona_manager", None)
-        getter = getattr(persona_mgr, "get_persona_v3_by_id", None)
-        profile = getter(persona_id) if callable(getter) else None
-        if profile is None:
-            raise WorkerConfigError(f"管家的人格不存在: {persona_id}")
-
-    if profile is not None:
-        tools = profile.get("tools")
-    elif "tools" in persona:
-        tools = persona.get("tools")
-    elif _is_migrated_legacy_worker(selected):
-        # Fail-closed for migrated 4.29->4.30 records whose inline tools were dropped
-        # by AstrBot's migrator and which have no linked persona yet.
-        raise WorkerConfigError(
-            f"管家 {selected.name} 没有可验证的工具配置，请在 AstrBot 关联管家人格"
-        )
-    else:
-        # Native AstrBot 4.30 Dashboard workers created without a persona override omit
-        # ``tools``; run them with an explicit least-privilege empty selection (never None).
-        tools = []
-
-    provider_id = str(model_cfg.get("provider_id") or "").strip() or None
-    system_prompt = (
-        (profile.get("prompt") if profile is not None else None)
-        or persona.get("system_prompt")
-        or default_persona
+    spec = _build_native_worker_spec(
+        context,
+        selected,
+        default_persona=default_persona,
     )
-    begin_dialogs = (
-        list(profile.get("_begin_dialogs_processed") or [])
-        if profile is not None
-        else []
-    )
-    return (
-        WorkerSpec(
-            name=selected.name,
-            provider_id=provider_id,
-            system_prompt=str(system_prompt or ""),
-            tools=tools,
-            begin_dialogs=begin_dialogs,
-        ),
-        selected.name,
-    )
+    return spec, selected.name
 
 
 # ---------------------------------------------------------------------------

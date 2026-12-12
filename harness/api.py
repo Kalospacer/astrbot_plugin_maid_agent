@@ -15,7 +15,7 @@ from . import contracts as c
 from ._log import logger
 from .context_state import ContextState
 from .history import derive_surface, history_page, visible_events
-from .rpc import RpcError, bad_request, session_not_found
+from .rpc import RpcError, bad_request, internal_error, session_not_found
 from .store import new_session_id
 
 SETTINGS_NS = "maid"
@@ -142,12 +142,27 @@ class ApiProxy:
                 {"agentPreset": preset},
             )
 
+    def _provider_exists(self, provider_id: str) -> bool | None:
+        """Check whether `provider_id` is currently registered on host context.
+
+        Returns None only when a minimal test stub exposes neither lookup API.
+        """
+        ctx = self.registry.context
+        getter = getattr(ctx, "get_provider_by_id", None)
+        if callable(getter):
+            return getter(provider_id) is not None
+        all_fn = getattr(ctx, "get_all_providers", None)
+        if callable(all_fn):
+            return any(p.meta().id == provider_id for p in all_fn())
+        return None
+
     async def _validate_worker_preset(
         self,
         preset: str,
         *,
         available: list[str] | None = None,
         session_id: str | None = None,
+        session_override: str = "",
     ) -> str:
         """Validate `preset` against its exact runnable worker/persona without fallback."""
         from ..astrbot_compat import (
@@ -164,7 +179,7 @@ class ApiProxy:
             invalid_data["sessionId"] = session_id
 
         try:
-            _, resolved_name = await resolve_worker(
+            worker, resolved_name = await resolve_worker(
                 self.registry.context,
                 preset,
                 fallback_agent_name=None,
@@ -180,6 +195,17 @@ class ApiProxy:
                 f"未知的 agent 组合: {preset}",
                 not_found_data,
             )
+
+        worker_provider = str(worker.provider_id or "").strip()
+        if worker_provider:
+            override = session_override.strip()
+            has_valid_override = bool(override) and self._provider_exists(override) is True
+            if not has_valid_override and self._provider_exists(worker_provider) is False:
+                raise RpcError(
+                    "agent-preset-invalid",
+                    f"未找到子 agent provider: {worker_provider}",
+                    invalid_data,
+                )
         return resolved_name.strip()
 
     async def session_create(self, payload: dict) -> dict:
@@ -261,32 +287,60 @@ class ApiProxy:
 
     async def session_models(self, payload: dict) -> dict:
         session_id = str(payload.get("sessionId") or "")
-        log = self._require_session(session_id)
-        meta = log.load_meta()
 
-        handoff_provider = ""
-        driver = self.registry.drivers.get(session_id)
-        agent_name = (driver.agent_name if driver else "") or str(meta.get("agentName") or "")
-        try:
-            worker, _ = await self.registry.resolve_worker(
-                agent_name
-            )
-            handoff_provider = str(worker.provider_id or "")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[maid] 解析会话 agent 失败: session=%s agent=%s err=%s", session_id[:8], agent_name, exc)
+        def _session_state(log_obj) -> tuple[str, str, str]:
+            meta = log_obj.load_meta()
+            driver = self.registry.drivers.get(session_id)
+            agent_name = (driver.agent_name if driver else "") or str(meta.get("agentName") or "")
+            override = str(meta.get("providerId") or "").strip()
+            umo = str(meta.get("umo") or DASHBOARD_UMO)
+            return agent_name, override, umo
 
-        # Re-read meta after awaiting worker resolution so a concurrent session_select_model
-        # override is never shadowed by a pre-await snapshot.
-        meta = log.load_meta()
-        override = str(meta.get("providerId") or "").strip()
-        umo = str(meta.get("umo") or DASHBOARD_UMO)
-        default_provider = (
-            ""
-            if (override or handoff_provider)
-            else await self.registry.context.get_current_chat_provider_id(umo)
-        )
-        override = str(log.load_meta().get("providerId") or "").strip()
-        effective = override or handoff_provider or default_provider
+        override = ""
+        effective = ""
+        for _ in range(4):
+            log = self._require_session(session_id)
+            agent_name, override, umo = _session_state(log)
+            if override:
+                effective = override
+                break
+
+            handoff_provider = ""
+            try:
+                worker, _ = await self.registry.resolve_worker(agent_name)
+                handoff_provider = str(worker.provider_id or "")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[maid] 解析会话 agent 失败: session=%s agent=%s err=%s",
+                    session_id[:8],
+                    agent_name,
+                    exc,
+                )
+
+            # Re-verify session existence, override, and worker after awaiting so concurrent
+            # deletion, session.selectModel, or agentPreset.select cannot return stale state.
+            log = self._require_session(session_id)
+            latest_agent, override, umo = _session_state(log)
+            if override:
+                effective = override
+                break
+            if latest_agent != agent_name:
+                continue
+            if handoff_provider:
+                effective = handoff_provider
+                break
+
+            default_provider = await self.registry.context.get_current_chat_provider_id(umo)
+            log = self._require_session(session_id)
+            latest_agent, override, _ = _session_state(log)
+            if override:
+                effective = override
+                break
+            if latest_agent != agent_name:
+                continue
+            effective = default_provider
+            break
+
         providers = []
         current_model = ""
         for provider in self.registry.context.get_all_providers():
@@ -546,19 +600,25 @@ class ApiProxy:
         return {"items": [self._decision_view(item) for item in decisions]}
 
 
-    async def _preset_entries(self) -> list[dict]:
-        from ..astrbot_compat import list_worker_names
+    async def _discover_preset_names(self) -> tuple[list[str], list[str]]:
+        from ..astrbot_compat import discover_worker_names
 
-        names: list[str] = []
         try:
-            names = await list_worker_names(self.registry.context)
+            all_names, valid_names = await discover_worker_names(self.registry.context)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[maid] 读取 subagent 列表失败: %s", exc)
+            raise internal_error(f"读取 subagent 列表失败: {exc}") from exc
         allowed = set(getattr(self.registry.config, "allowed_agent_names", ()))
+        return (
+            [name for name in sorted(all_names) if name in allowed],
+            [name for name in sorted(valid_names) if name in allowed],
+        )
+
+    async def _preset_entries(self) -> list[dict]:
+        _, valid_allowed = await self._discover_preset_names()
         return [
             {"id": name, "trust": "system", "name": name}
-            for name in sorted(names)
-            if name in allowed
+            for name in valid_allowed
         ]
 
     async def preset_list(self, payload: dict) -> dict:
@@ -578,18 +638,18 @@ class ApiProxy:
                 )
 
         _ensure_session_unlocked()
-        entries = await self._preset_entries()
-        available = [e["id"] for e in entries]
-        if not preset or preset not in set(available):
+        all_allowed, valid_allowed = await self._discover_preset_names()
+        if not preset or preset not in set(all_allowed):
             raise RpcError(
                 "agent-preset-not-found",
                 f"未知的 agent 组合: {preset}",
-                {"agentPreset": preset, "available": available},
+                {"agentPreset": preset, "available": valid_allowed},
             )
+        session_override = str(log.load_meta().get("providerId") or "").strip()
         await self._validate_worker_preset(
             preset,
-            available=available,
             session_id=session_id,
+            session_override=session_override,
         )
         # Recheck session existence, lock state, and allowlist after awaiting
         # store.list() / resolve_worker(), so concurrent delete / prompt / settings updates cannot race.

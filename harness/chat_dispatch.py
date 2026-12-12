@@ -5,12 +5,14 @@ session 只负责上下文，不决定任务身份。每次工具派发都填写
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 
 from ..config import render_dispatch_prompt
 from ..constants import DISPATCHED_NEXT_STEP
 from ..maid_dispatcher import ensure_default_subagent
+from ._log import logger
 from .admission import FORM_FIELDS, Admission, AdmissionError, assess, parse_form
 from .events_shim import identity_from_event, image_paths_from_event
 from .tasks import add_input, new_assignment, running_assignment
@@ -169,8 +171,13 @@ class ChatRuntime:
             agent_name = cfg.default_agent_name
             try:
                 await self.registry.resolve_worker(agent_name)
+            except asyncio.CancelledError:
+                raise
             except ValueError as exc:
                 return self.error(state, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[maid] 读取管家配置失败: agent=%s err=%s", agent_name, exc)
+                return self.error(state, f"暂时无法读取管家配置，请稍后重试: {exc}")
             identity = identity_from_event(event)
             images = await image_paths_from_event(event)
             if event.get_extra("agent_stop_requested"):

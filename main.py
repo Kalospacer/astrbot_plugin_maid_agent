@@ -150,18 +150,17 @@ def _select_relay_outputs(outputs: list[Any]) -> list[Any]:
     """Select outputs to deliver for a 4.30 relay turn without dropping text alongside media tools.
 
     Preserves the text-only path when no tool output exists, keeps non-tool replies alongside
-    attachment-only (or distinct-text) tool outputs, and deduplicates replies whose plain text
-    is already contained in the same-chat tool outputs.
+    attachment-only (or distinct-text) tool outputs, and deduplicates replies whose complete
+    normalized plain text matches an individual same-chat tool output.
     """
     tool_outputs = [item for item in outputs if getattr(item, "source", None) == "tool"]
     if not tool_outputs:
         return list(outputs)
-    tool_texts = [
+    tool_text_set = {
         norm
         for item in tool_outputs
         if (norm := _normalize_relay_text(_extract_relay_plain_text(getattr(item, "content", None))))
-    ]
-    combined_tool_text = " ".join(tool_texts)
+    }
     selected: list[Any] = []
     for item in outputs:
         if getattr(item, "source", None) == "tool":
@@ -172,12 +171,7 @@ def _select_relay_outputs(outputs: list[Any]) -> list[Any]:
         has_media = _has_non_plain_relay_content(content)
         if not reply_text and not has_media:
             continue
-        if (
-            not has_media
-            and reply_text
-            and tool_texts
-            and (any(reply_text in text for text in tool_texts) or reply_text in combined_tool_text)
-        ):
+        if not has_media and reply_text and reply_text in tool_text_set:
             continue
         selected.append(item)
     return selected
@@ -933,7 +927,16 @@ class MaidAgent(Star):
 
     async def _wake_main_agent(self, payload: dict, key: str) -> None:
         """wake 副作用的处理器：唤醒大小姐转述一次管家的上报；同一次唤醒只投递一次。"""
-        if self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (key,)).fetchone() is not None:
+        if self._has_receipt(key):
+            outcome = self._receipt_outcome(key)
+            if outcome is not None:
+                try:
+                    task = self.registry.tasks.get(payload["task_id"])
+                except ValueError:
+                    task = None
+                driver = self.registry.driver(task["sessionId"]) if task is not None else None
+                if driver is not None and driver.log.load_meta().get("deliveryStatus") != outcome:
+                    await driver.emit_delivery("main-summary", outcome)
             return
         task = self.registry.tasks.get(payload["task_id"])
         report = next(
@@ -1103,6 +1106,21 @@ class MaidAgent(Star):
     def _has_receipt(self, receipt_id: str) -> bool:
         return self.db.execute("SELECT 1 FROM receipts WHERE id = ?", (receipt_id,)).fetchone() is not None
 
+    def _has_any_output_receipt(self, key: str) -> bool:
+        escaped = _escape_sql_like(key)
+        row = self.db.execute(
+            "SELECT 1 FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' LIMIT 1",
+            (f"{escaped}:idx:%", f"{escaped}:sha:%"),
+        ).fetchone()
+        return row is not None
+
+    def _receipt_outcome(self, key: str) -> str | None:
+        if self._has_receipt(f"{key}:outcome:sent"):
+            return "sent"
+        if self._has_receipt(f"{key}:outcome:skipped"):
+            return "skipped"
+        return None
+
     def _record_output_receipt(self, sha_receipt: str) -> None:
         now = c.now_ms()
         with self.db.transaction():
@@ -1139,11 +1157,13 @@ class MaidAgent(Star):
                 raise TimeoutError(f"管家转述主会话超时（>{timeout_s:g}s）") from exc
             return curr_cid != cid or not self.registry.epoch_active(umo, task["epoch"])
 
-        if await _is_stale(strict_deadline=True):
-            self._record_receipt(key)
-            return False
-
         pending_cache = self._pending_relay_cache()
+        if await _is_stale(strict_deadline=True):
+            cached = pending_cache.get(key)
+            delivered_any = self._has_any_output_receipt(key) or bool(cached and cached.accepted)
+            self._record_receipt(key, outcome="sent" if delivered_any else "skipped")
+            return delivered_any
+
         batch = pending_cache.get(key)
         if batch is None:
             batch = self._load_relay_batch(key)
@@ -1264,11 +1284,11 @@ class MaidAgent(Star):
             if result.status != TurnStatus.COMPLETED:
                 return False
             if str(getattr(result, "reason", "") or "").strip().lower() == "skipped":
-                self._record_receipt(key)
+                self._record_receipt(key, outcome="skipped")
                 return False
 
             if await _is_stale(strict_deadline=False):
-                self._record_receipt(key)
+                self._record_receipt(key, outcome="skipped")
                 return False
 
             outputs = [item for item in outputs if item.target_umo == umo]
@@ -1310,18 +1330,18 @@ class MaidAgent(Star):
                 continue
             async with self._chat_delivery_lock(umo):
                 if await _is_stale(strict_deadline=False):
-                    self._record_receipt(key)
+                    self._record_receipt(key, outcome="sent" if delivered_any else "skipped")
                     return delivered_any
                 sent_ok = await guarded_ctx.send_message(umo, chain_from_content(item.content))
                 if not sent_ok:
                     if not _delivery_allowed():
-                        self._record_receipt(key)
+                        self._record_receipt(key, outcome="sent" if delivered_any else "skipped")
                         return delivered_any
                     raise RuntimeError("管家转述未投递到原会话")
                 batch.accepted.add(receipt_id)
                 self._record_output_receipt(receipt_id)
                 delivered_any = True
-        self._record_receipt(key)
+        self._record_receipt(key, outcome="sent" if delivered_any else "skipped")
         return delivered_any
 
     async def _relay_report_v429(self, task: dict, report: dict, kind: str, key: str) -> bool:
@@ -1382,7 +1402,7 @@ class MaidAgent(Star):
                     return False
                 conversation_id = await ctx.conversation_manager.get_curr_conversation_id(umo)
                 if conversation_id != task["conversationId"]:
-                    self._record_receipt(key)
+                    self._record_receipt(key, outcome="skipped")
                     return False
                 conv = await ctx.conversation_manager.get_conversation(umo, conversation_id)
                 if conv is None:
@@ -1459,15 +1479,21 @@ class MaidAgent(Star):
                     history[-1][MAID_NOTIFICATION_IDS_META_KEY] = [key]
                     history[-1][MAID_NOTIFICATION_ID_META_KEY] = key
                     await ctx.conversation_manager.update_conversation(umo, conversation_id, history=history)
-                self._record_receipt(key)
+                self._record_receipt(key, outcome="sent")
             return True
         finally:
             active_event_registry.unregister(cron_event)
 
-    def _record_receipt(self, key: str) -> None:
+    def _record_receipt(self, key: str, *, outcome: str | None = None) -> None:
         escaped = _escape_sql_like(key)
+        now = c.now_ms()
         with self.db.transaction():
-            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, c.now_ms()))
+            self.db.execute("INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)", (key, now))
+            if outcome in ("sent", "skipped"):
+                self.db.execute(
+                    "INSERT OR IGNORE INTO receipts (id, at) VALUES (?, ?)",
+                    (f"{key}:outcome:{outcome}", now),
+                )
             self.db.execute(
                 "DELETE FROM receipts WHERE id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
                 (f"{escaped}:idx:%", f"{escaped}:sha:%"),

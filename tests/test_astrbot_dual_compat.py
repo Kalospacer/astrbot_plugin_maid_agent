@@ -17,10 +17,11 @@ import pytest
 from astrbot_plugin_maid_agent import astrbot_compat as compat
 from astrbot_plugin_maid_agent.config import MAID_AGENT_PERSONA, MaidModeConfig
 from astrbot_plugin_maid_agent.harness.api import ApiProxy
+from astrbot_plugin_maid_agent.harness.chat_dispatch import ChatRuntime
 from astrbot_plugin_maid_agent.harness.db import Database
 from astrbot_plugin_maid_agent.harness.drivers import DriverRegistry, SessionDriver
 from astrbot_plugin_maid_agent.harness.events_shim import MaidAgentEvent, identity_from_event
-from astrbot_plugin_maid_agent.harness.rpc import RpcError
+from astrbot_plugin_maid_agent.harness.rpc import RPC_ERROR_CODES, RpcError
 from astrbot_plugin_maid_agent.harness.store import SessionStore
 from astrbot_plugin_maid_agent.maid_dispatcher import _build_runner, ensure_default_subagent
 from astrbot_plugin_maid_agent.main import MaidAgent
@@ -1399,6 +1400,17 @@ def _make_relay_plugin(tmp_path, context, *, active_epochs: set[int] | None = No
     return plugin, db
 
 
+async def _await_relay_with_watchdog(coro, *, watchdog_s: float = 3.0):
+    """Run a relay coroutine under an independent watchdog so deadline regressions fail explicitly."""
+    relay_task = asyncio.create_task(coro)
+    done, _ = await asyncio.wait({relay_task}, timeout=watchdog_s)
+    if relay_task not in done:
+        relay_task.cancel()
+        await asyncio.gather(relay_task, return_exceptions=True)
+        pytest.fail(f"relay did not settle within independent watchdog ({watchdog_s}s)")
+    return relay_task.result()
+
+
 def test_relay_api_resolvers_match_current_host_runtime():
     """Invoke the real compatibility relay resolver without mocking against the live AstrBot host."""
     try:
@@ -1565,6 +1577,81 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
             ("qq:FriendMessage:1", "CHAIN:[{'type': 'plain', 'text': '纯文本转述完成'}]")
         ]
 
+        # (a5) Distinct reply that is only a substring of a tool message (or spans combined tools)
+        #      must NOT be suppressed.
+        sent_substring: list = []
+
+        class _FakeRunSubstringReply:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="tool",
+                        content=[{"type": "plain", "text": "The request was not approved."}],
+                    ),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="reply",
+                        content=[{"type": "plain", "text": "approved."}],
+                    ),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunSubstringReply())
+        ctx.send_message = AsyncMock(
+            side_effect=lambda _umo, chain: sent_substring.append((_umo, chain)) or True
+        )
+        assert await plugin._relay_report(task, report, "result", "key-substring-keep") is True
+        assert sent_substring == [
+            ("qq:FriendMessage:1", "CHAIN:[{'type': 'plain', 'text': 'The request was not approved.'}]"),
+            ("qq:FriendMessage:1", "CHAIN:[{'type': 'plain', 'text': 'approved.'}]"),
+        ]
+
+        sent_combined_distinct: list = []
+
+        class _FakeRunCombinedToolTexts:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="tool",
+                        content=[{"type": "plain", "text": "Step 1 done."}],
+                    ),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="tool",
+                        content=[{"type": "plain", "text": "Step 2 done."}],
+                    ),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(
+                        target_umo="qq:FriendMessage:1",
+                        source="reply",
+                        content=[{"type": "plain", "text": "Step 1 done. Step 2 done."}],
+                    ),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_FakeRunCombinedToolTexts())
+        ctx.send_message = AsyncMock(
+            side_effect=lambda _umo, chain: sent_combined_distinct.append((_umo, chain)) or True
+        )
+        assert await plugin._relay_report(task, report, "result", "key-combined-keep") is True
+        assert len(sent_combined_distinct) == 3
+
         # (b) FAILED turn raises RuntimeError so EffectQueue retries instead of swallowing
         class _FakeRunFailed:
             async def events(self):
@@ -1621,7 +1708,9 @@ async def test_relay_v430_tool_dedup_failure_retry_and_mid_delivery_guard(tmp_pa
         plugin._relay_turn_timeout_s = 0.05
         ctx.agent.run_turn = AsyncMock(return_value=_FakeRunStalled())
         with pytest.raises(TimeoutError, match="超时"):
-            await plugin._relay_report(task, report, "result", "key-timeout")
+            await _await_relay_with_watchdog(
+                plugin._relay_report(task, report, "result", "key-timeout")
+            )
         assert cancelled_stalled["called"] is True
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-timeout",)).fetchone() is None
         plugin._relay_turn_timeout_s = 180.0
@@ -1971,7 +2060,8 @@ async def test_preset_select_rejects_unstartable_workers_without_default_fallbac
         assert log.load_meta()["agentName"] == "butler"
         assert driver.agent_name == "butler"
 
-        # (3) Worker disappearing between list and validation must NOT silently fall back to default "butler".
+        # (3) Worker disappearing between list and validation must NOT silently fall back to default "butler"
+        #     and must NOT return a stale `available` list still naming the vanished preset.
         list_calls = {"n": 0}
 
         async def _vanishing_list():
@@ -1984,6 +2074,7 @@ async def test_preset_select_rejects_unstartable_workers_without_default_fallbac
         with pytest.raises(RpcError) as vanish_exc:
             await api.preset_select({"sessionId": log.session_id, "agentPreset": "research"})
         assert vanish_exc.value.code == "agent-preset-not-found"
+        assert "available" not in vanish_exc.value.details
         assert log.load_meta()["agentName"] == "butler"
 
         # (4) Concurrent turn/start during the second (validation) store.list() await still rejects as locked.
@@ -2065,7 +2156,9 @@ async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_p
     try:
         t0 = asyncio.get_running_loop().time()
         with pytest.raises(TimeoutError, match="超时"):
-            await plugin._relay_report(task, report, "result", "key-startup-timeout")
+            await _await_relay_with_watchdog(
+                plugin._relay_report(task, report, "result", "key-startup-timeout")
+            )
         elapsed = asyncio.get_running_loop().time() - t0
         assert elapsed < 1.0
         assert startup_cancelled["value"] is True
@@ -2118,7 +2211,9 @@ async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_p
         ctx.conversation_manager.get_curr_conversation_id = AsyncMock(side_effect=_lookup_20ms)
         ctx.agent.run_turn = AsyncMock(side_effect=_startup_30ms)
         with pytest.raises(TimeoutError, match="超时"):
-            await plugin._relay_report(task, report, "result", "key-shared-deadline")
+            await _await_relay_with_watchdog(
+                plugin._relay_report(task, report, "result", "key-shared-deadline")
+            )
         assert collect_cancelled["value"] is True
         assert len(lookup_timeouts) == 1
         assert lookup_timeouts[0] == pytest.approx(0.08)
@@ -2147,7 +2242,9 @@ async def test_relay_v430_startup_timeout_shared_deadline_and_cancellation(tmp_p
         ctx.conversation_manager.get_curr_conversation_id = AsyncMock(side_effect=_stalled_lookup)
         ctx.agent.run_turn = AsyncMock(side_effect=AssertionError("must not start run_turn when lookup stalls"))
         with pytest.raises(TimeoutError, match="超时"):
-            await plugin._relay_report(task, report, "result", "key-lookup-timeout")
+            await _await_relay_with_watchdog(
+                plugin._relay_report(task, report, "result", "key-lookup-timeout")
+            )
         assert lookup_cancelled["value"] is True
         ctx.agent.run_turn.assert_not_called()
         assert db.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-lookup-timeout",)).fetchone() is None
@@ -2199,6 +2296,8 @@ async def test_relay_v430_bounded_cancel_cleanup_prevents_overlap_and_shutdown_h
 
     cancel_started = asyncio.Event()
     release_cancel = asyncio.Event()
+    shutdown_release = asyncio.Event()
+    relay_task: asyncio.Task | None = None
 
     class _HungCancelRun:
         async def events(self):
@@ -2256,7 +2355,6 @@ async def test_relay_v430_bounded_cancel_cleanup_prevents_overlap_and_shutdown_h
 
         # (4) Shutdown cancellation also bounds hung run.cancel() so caller/EffectQueue.stop() finishes promptly.
         shutdown_cancel_started = asyncio.Event()
-        shutdown_release = asyncio.Event()
         collect_entered = asyncio.Event()
 
         class _ShutdownHungCancelRun:
@@ -2290,6 +2388,17 @@ async def test_relay_v430_bounded_cancel_cleanup_prevents_overlap_and_shutdown_h
         await asyncio.sleep(0.02)
     finally:
         release_cancel.set()
+        shutdown_release.set()
+        if relay_task is not None and not relay_task.done():
+            relay_task.cancel()
+            await asyncio.gather(relay_task, return_exceptions=True)
+        pending_cleanups = [
+            cleanup_task
+            for _, cleanup_task in list(plugin._relay_cleanup_tasks().values())
+            if not cleanup_task.done()
+        ]
+        if pending_cleanups:
+            await asyncio.gather(*pending_cleanups, return_exceptions=True)
         db.close()
 
 
@@ -2392,6 +2501,11 @@ async def test_relay_v430_persisted_output_components_roundtrip_and_v1_db_upgrad
         expected_chain = chain_from_content(part_b)
         assert len(sent_chains[1].chain) == len(expected_chain.chain) == 2
         assert sent_chains[1].get_plain_text() == "第二条附带图片"
+        assert type(sent_chains[1].chain[1]) is type(expected_chain.chain[1])
+        assert getattr(sent_chains[1].chain[1], "file", None) == getattr(
+            expected_chain.chain[1], "file", None
+        )
+        assert getattr(sent_chains[1].chain[1], "file", None) == "/tmp/demo.png"
         assert db2.execute("SELECT 1 FROM receipts WHERE id = ?", ("key-real-rt",)).fetchone() is not None
         assert db2.execute("SELECT 1 FROM relay_batches WHERE key = ?", ("key-real-rt",)).fetchone() is None
     finally:
@@ -2653,5 +2767,401 @@ async def test_relay_v430_file_only_real_output_component_keeps_reply_text(tmp_p
         assert sent_chains[0].get_plain_text() == ""
         assert len(sent_chains[0].chain) == 1
         assert sent_chains[1].get_plain_text() == "管家已经生成好报告，请问还需要补充其他数据吗？"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_api_session_models_preset_list_provider_validation_and_rpc_codes(tmp_path):
+    """Cover session_models deletion/worker-switch races, preset_list errors/filtering, provider validation, and RPC codes."""
+    assert "agent-preset-not-allowed" in RPC_ERROR_CODES
+
+    db = Database(tmp_path / "api_hardening.sqlite")
+    store = SessionStore(tmp_path, db)
+    mux = SimpleNamespace(publish=Mock())
+    host = SimpleNamespace(publish=Mock())
+    try:
+        provider_a = SimpleNamespace(meta=lambda: SimpleNamespace(id="prov-a", model="m-a", type="openai"))
+        provider_b = SimpleNamespace(meta=lambda: SimpleNamespace(id="prov-b", model="m-b", type="openai"))
+        live_providers = {"prov-a": provider_a, "prov-b": provider_b}
+
+        worker_a = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="worker_a",
+            config={"model": {"provider_id": "prov-a"}, "persona": {"tools": []}},
+        )
+        worker_b = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="worker_b",
+            config={"model": {"provider_id": "prov-b"}, "persona": {"tools": []}},
+        )
+        worker_inherit = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="worker_inherit",
+            config={"persona": {"tools": []}},
+        )
+        worker_deleted_prov = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="worker_dead_prov",
+            config={"model": {"provider_id": "prov-deleted"}, "persona": {"tools": []}},
+        )
+        worker_deleted_persona = _FakeStoredConfig(
+            config_id=str(uuid4()),
+            name="worker_dead_persona",
+            config={"persona": {"persona_id": "missing_persona"}},
+        )
+        worker_migrated_broken = _FakeStoredConfig(
+            config_id=str(uuid5(NAMESPACE_URL, "astrbot:agent-config:migrated_broken")),
+            name="migrated_broken",
+            config={"persona": {"persona_id": ""}},
+        )
+
+        cfg_store = _FakeAgentConfigStore(
+            [
+                worker_a,
+                worker_b,
+                worker_inherit,
+                worker_deleted_prov,
+                worker_deleted_persona,
+                worker_migrated_broken,
+            ]
+        )
+        ctx = _v430_context(cfg_store, personas={})
+        ctx.get_all_providers = lambda: list(live_providers.values())
+        ctx.get_provider_by_id = lambda pid: live_providers.get(pid)
+        ctx.get_current_chat_provider_id = AsyncMock(return_value="prov-a")
+
+        registry = DriverRegistry(
+            ctx,
+            store,
+            mux,
+            host,
+            MaidModeConfig(
+                default_agent_name="worker_a",
+                allowed_agent_names=[
+                    "worker_a",
+                    "worker_b",
+                    "worker_inherit",
+                    "worker_dead_prov",
+                    "worker_dead_persona",
+                    "migrated_broken",
+                ],
+            ),
+        )
+        api = ApiProxy(store=store, registry=registry, config_holder=SimpleNamespace())
+
+        # (1) preset_list excludes workers with deleted persona or broken migration, keeping runnable ones.
+        listed = await api.preset_list({})
+        listed_ids = [p["id"] for p in listed["presets"]]
+        assert "worker_dead_persona" not in listed_ids
+        assert "migrated_broken" not in listed_ids
+        assert {"worker_a", "worker_b", "worker_inherit"}.issubset(set(listed_ids))
+
+        # (2) preset_list propagates native worker-store read failures as RPC internal error;
+        #     empty store still returns an empty list.
+        cfg_store.list = AsyncMock(side_effect=RuntimeError("sqlite locked"))
+        with pytest.raises(RpcError) as store_err:
+            await api.preset_list({})
+        assert store_err.value.code == "internal"
+        assert "sqlite locked" in store_err.value.message
+
+        cfg_store.list = AsyncMock(return_value=[])
+        empty_listed = await api.preset_list({})
+        assert empty_listed["presets"] == []
+
+        # Restore full store.
+        cfg_store.list = AsyncMock(
+            return_value=[
+                worker_a,
+                worker_b,
+                worker_inherit,
+                worker_deleted_prov,
+                worker_deleted_persona,
+                worker_migrated_broken,
+            ]
+        )
+
+        # (3) session_create & preset_select reject worker with missing explicit provider when no valid override exists;
+        #     inherited-provider worker succeeds; valid session override allows preset_select.
+        with pytest.raises(RpcError) as dead_create:
+            await api.session_create({"agentPreset": "worker_dead_prov"})
+        assert dead_create.value.code == "agent-preset-invalid"
+        assert "prov-deleted" in dead_create.value.message
+
+        created_inherit = await api.session_create({"agentPreset": "worker_inherit"})
+        assert created_inherit["agentPreset"] == "worker_inherit"
+
+        log = store.create_session(meta={"umo": "u:1", "agentName": "worker_a"})
+        with pytest.raises(RpcError) as dead_select:
+            await api.preset_select({"sessionId": log.session_id, "agentPreset": "worker_dead_prov"})
+        assert dead_select.value.code == "agent-preset-invalid"
+        assert log.load_meta()["agentName"] == "worker_a"
+
+        # With a valid session provider override, selecting worker_dead_prov is permitted.
+        log.update_meta(providerId="prov-b")
+        ok_override = await api.preset_select({"sessionId": log.session_id, "agentPreset": "worker_dead_prov"})
+        assert ok_override == {"agentPreset": "worker_dead_prov"}
+        log.update_meta(agentName="worker_a", providerId="")
+
+        # (4) session_models returns session-not-found if session is deleted while awaiting resolve_worker.
+        entered_del = asyncio.Event()
+        release_del = asyncio.Event()
+        orig_list = cfg_store.list
+
+        async def _list_pause_for_delete():
+            entered_del.set()
+            await release_del.wait()
+            return [worker_a, worker_b]
+
+        cfg_store.list = _list_pause_for_delete
+        log_del = store.create_session(meta={"umo": "u:del", "agentName": "worker_a"})
+        models_del_task = asyncio.create_task(api.session_models({"sessionId": log_del.session_id}))
+        try:
+            await asyncio.wait_for(entered_del.wait(), timeout=2.0)
+            store.delete_session(log_del.session_id)
+            release_del.set()
+            with pytest.raises(RpcError) as del_exc:
+                await models_del_task
+            assert del_exc.value.code == "session-not-found"
+        finally:
+            release_del.set()
+            if not models_del_task.done():
+                models_del_task.cancel()
+                await asyncio.gather(models_del_task, return_exceptions=True)
+
+        # (5) session_models re-resolves worker B if preset switches A -> B while awaiting worker A.
+        entered_sw = asyncio.Event()
+        release_sw = asyncio.Event()
+        sw_calls = {"n": 0}
+
+        async def _list_pause_first():
+            sw_calls["n"] += 1
+            if sw_calls["n"] == 1:
+                entered_sw.set()
+                await release_sw.wait()
+            return [worker_a, worker_b]
+
+        cfg_store.list = _list_pause_first
+        log_sw = store.create_session(meta={"umo": "u:sw", "agentName": "worker_a"})
+        driver_sw = registry.attach(log_sw.session_id)
+        driver_sw.agent_name = "worker_a"
+        models_sw_task = asyncio.create_task(api.session_models({"sessionId": log_sw.session_id}))
+        try:
+            await asyncio.wait_for(entered_sw.wait(), timeout=2.0)
+            log_sw.update_meta(agentName="worker_b")
+            driver_sw.agent_name = "worker_b"
+            release_sw.set()
+            models_sw = await models_sw_task
+            assert models_sw["current"]["provider"] == "prov-b"
+            assert models_sw["current"]["model"] == "m-b"
+            assert models_sw["current"]["override"] is False
+        finally:
+            release_sw.set()
+            if not models_sw_task.done():
+                models_sw_task.cancel()
+                await asyncio.gather(models_sw_task, return_exceptions=True)
+            cfg_store.list = orig_list
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_dispatch_translates_worker_store_failure_and_preserves_cancel(tmp_path):
+    """Non-ValueError worker storage failures return a structured dispatch error while CancelledError propagates."""
+    db = Database(tmp_path / "dispatch_err.sqlite")
+    store = SessionStore(tmp_path, db)
+    mux = SimpleNamespace(publish=Mock())
+    host = SimpleNamespace(publish=Mock())
+    try:
+        cfg_store = _FakeAgentConfigStore([])
+        cfg_store.list = AsyncMock(side_effect=RuntimeError("database busy"))
+        ctx = _v430_context(cfg_store)
+        ctx.conversation_manager = SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-d"))
+        cfg = MaidModeConfig(default_agent_name="butler", allowed_agent_names=["butler"])
+        registry = DriverRegistry(ctx, store, mux, host, cfg)
+        plugin = SimpleNamespace(
+            context=ctx,
+            maid_mode_config=cfg,
+            registry=registry,
+            store=store,
+            _sync_config_from_store=lambda: None,
+        )
+        runtime = ChatRuntime(plugin)
+        event = SimpleNamespace(
+            unified_msg_origin="qq:FriendMessage:88",
+            message_str="帮我查一下",
+            get_extra=lambda _k, default=None: default,
+            get_sender_id=lambda: "u88",
+            get_sender_name=lambda: "Alice",
+        )
+        form = {
+            "rule_assessments": [],
+            "direction": {
+                "implementation_requested": False,
+                "target_basis": "specified",
+                "requires_design_decision": False,
+                "evidence": "帮我查一下",
+            },
+            "intent_evidence": "帮我查一下",
+            "scope": "查资料",
+        }
+        outcome = await runtime.dispatch(event, prompt="查资料", form=form)
+        assert outcome["status"] == "error"
+        assert "database busy" in outcome["error"]
+        assert "tasks" in outcome
+
+        # Cancellation must propagate rather than being converted into a dispatch error.
+        cfg_store.list = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await runtime.dispatch(event, prompt="查资料", form=form)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_wake_main_agent_restores_delivery_status_on_retry_and_stale_partial_delivery(tmp_path, monkeypatch):
+    """Retry after failed emit_delivery repairs status to sent/skipped without resending; stale partial retry keeps sent."""
+
+    class _Status:
+        COMPLETED = "completed"
+        FAILED = "failed"
+        CANCELLED = "cancelled"
+
+    monkeypatch.setattr(
+        "astrbot_plugin_maid_agent.main.resolve_agent_turn_api",
+        lambda: (lambda text: {"plain": text}, _Status, lambda content: f"CHAIN:{content}"),
+    )
+
+    db = Database(tmp_path / "wake_repair.sqlite")
+    store = SessionStore(tmp_path, db)
+    mux = SimpleNamespace(publish=Mock())
+    host = SimpleNamespace(publish=Mock())
+    try:
+        sent: list = []
+
+        class _SingleOutputRun:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(target_umo="qq:FriendMessage:50", source="reply", content="已送达"),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        ctx = SimpleNamespace(
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid-50")),
+            agent=SimpleNamespace(run_turn=AsyncMock(return_value=_SingleOutputRun())),
+            send_message=AsyncMock(side_effect=lambda umo, chain: sent.append((umo, chain)) or True),
+        )
+        registry = DriverRegistry(ctx, store, mux, host, MaidModeConfig())
+        state = registry.chats.ensure("qq:FriendMessage:50", "cid-50")
+        log = store.create_session(meta={"umo": "qq:FriendMessage:50", "agentName": "butler", "deliveryStatus": "pending"})
+        driver = registry.attach(log.session_id)
+        task = registry.tasks.create(
+            scope=registry.chats.key("qq:FriendMessage:50"),
+            epoch=state["epoch"],
+            umo="qq:FriendMessage:50",
+            conversation_id="cid-50",
+            branch="b1",
+            request="查一下",
+            strength="chat",
+        )
+        task["sessionId"] = log.session_id
+        task["assignments"] = [{"id": "a1", "report": {"id": "r1", "state": "ready", "summary": "ok"}}]
+        registry.tasks.save(task)
+
+        plugin = object.__new__(MaidAgent)
+        plugin.db = db
+        plugin.context = ctx
+        plugin.maid_mode_config = MaidModeConfig()
+        plugin.registry = registry
+
+        # Fail emit_delivery once on "sent" AFTER relay already committed receipt.
+        orig_emit = driver.emit_delivery
+        fail_once = {"sent": True}
+
+        async def _flaky_emit(channel: str, status: str, error: str = "") -> None:
+            if status == "sent" and fail_once["sent"]:
+                fail_once["sent"] = False
+                raise RuntimeError("transient status write error")
+            await orig_emit(channel, status, error)
+
+        driver.emit_delivery = _flaky_emit
+        payload = {"task_id": task["taskId"], "report_id": "r1", "kind": "result"}
+        with pytest.raises(RuntimeError, match="transient status write error"):
+            await plugin._wake_main_agent(payload, "wake-sent-1")
+        assert len(sent) == 1
+        assert log.load_meta()["deliveryStatus"] == "failed"
+
+        # Retry repairs deliveryStatus back to "sent" without resending or rerunning model.
+        await plugin._wake_main_agent(payload, "wake-sent-1")
+        assert len(sent) == 1
+        assert ctx.agent.run_turn.await_count == 1
+        assert log.load_meta()["deliveryStatus"] == "sent"
+
+        # Deliberately skipped wake (reason="skipped") repairs to "skipped", distinct from "sent".
+        class _SkippedRun:
+            async def events(self):
+                if False:
+                    yield
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="skipped")
+
+        ctx.agent.run_turn = AsyncMock(return_value=_SkippedRun())
+        fail_skip = {"skipped": True}
+
+        async def _flaky_emit_skip(channel: str, status: str, error: str = "") -> None:
+            if status == "skipped" and fail_skip["skipped"]:
+                fail_skip["skipped"] = False
+                raise RuntimeError("transient skip status error")
+            await orig_emit(channel, status, error)
+
+        driver.emit_delivery = _flaky_emit_skip
+        with pytest.raises(RuntimeError, match="transient skip status error"):
+            await plugin._wake_main_agent(payload, "wake-skip-1")
+        assert log.load_meta()["deliveryStatus"] == "failed"
+
+        await plugin._wake_main_agent(payload, "wake-skip-1")
+        assert log.load_meta()["deliveryStatus"] == "skipped"
+
+        # Stale retry after partial delivery preserves partial-delivery True outcome without sending remaining item.
+        class _TwoOutputRun:
+            async def events(self):
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(target_umo="qq:FriendMessage:50", source="tool", content="part-1"),
+                )
+                yield SimpleNamespace(
+                    type="output.ready",
+                    payload=SimpleNamespace(target_umo="qq:FriendMessage:50", source="tool", content="part-2"),
+                )
+
+            async def result(self):
+                return SimpleNamespace(status=_Status.COMPLETED, error=None, reason="completed")
+
+        sent_partial: list = []
+
+        async def _send_first_only(_umo, chain):
+            if "part-2" in chain:
+                return False
+            sent_partial.append(chain)
+            return True
+
+        ctx.agent.run_turn = AsyncMock(return_value=_TwoOutputRun())
+        ctx.send_message = AsyncMock(side_effect=_send_first_only)
+        with pytest.raises(RuntimeError, match="未投递"):
+            await plugin._relay_report(task, {"state": "ready", "summary": "ok"}, "result", "wake-partial-stale")
+        assert sent_partial == ["CHAIN:part-1"]
+
+        # Conversation switches before retry: must return True (part-1 delivered) and NOT send part-2.
+        ctx.conversation_manager.get_curr_conversation_id = AsyncMock(return_value="cid-switched")
+        ctx.send_message = AsyncMock(side_effect=AssertionError("must not send part-2 after conversation switch"))
+        assert (
+            await plugin._relay_report(task, {"state": "ready", "summary": "ok"}, "result", "wake-partial-stale")
+            is True
+        )
+        assert plugin._receipt_outcome("wake-partial-stale") == "sent"
     finally:
         db.close()

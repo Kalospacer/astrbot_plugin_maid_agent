@@ -22,10 +22,22 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 from astrbot.api.star import StarTools
-from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.tools import computer_tools as ct
+
+from .astrbot_compat import (
+    SUBAGENT_TOOL_NAMES,
+    FunctionTool,
+    ToolSet,
+    filter_session_tools,
+    get_agent_runner_config,
+    get_builtin_tool,
+    get_computer_tools_module,
+    get_computer_use_runtime,
+    get_send_message_tool,
+    resolve_selected_tools,
+)
 
 if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
     from astrbot.api.star import Context
     from astrbot.core.agent.handoff import HandoffTool
 
@@ -43,8 +55,10 @@ MEMORY_INDEX_FILENAME = "MEMORY.md"
 MEMORY_MAX_LINES = 200
 MEMORY_MAX_BYTES = 25_000
 
-_RECURSION_TOOL_NAMES = MAID_TOOL_NAMES
+_RECURSION_TOOL_NAMES = frozenset(MAID_TOOL_NAMES)
 _HANDOFF_TOOL_PREFIX = "transfer_to_"
+
+_UNSET = object()
 
 _FILE_TOOL_CLASS_NAMES = ("FileReadTool", "FileWriteTool", "FileEditTool")
 
@@ -58,8 +72,9 @@ _SANDBOX_TOOL_CLASS_NAMES = (
     "FileEditTool",
     "GrepTool",
 )
-_LOCAL_TOOL_CLASS_NAMES = (
-    "ExecuteShellTool",
+_LOCAL_SHELL_CLASS_NAMES_MODERN = ("LocalExecuteShellTool", "ShellSessionTool")
+_LOCAL_SHELL_CLASS_NAMES_LEGACY = ("ExecuteShellTool",)
+_LOCAL_BASE_TOOL_CLASS_NAMES = (
     "LocalPythonTool",
     "FileReadTool",
     "FileWriteTool",
@@ -73,12 +88,30 @@ _CUA_TOOL_CLASS_NAMES = (
 )
 
 
+def _is_native_subagent_tool(tool: FunctionTool) -> bool:
+    """Identify AstrBot native subagent delegation tools by ownership, not name alone."""
+    if tool.name not in SUBAGENT_TOOL_NAMES:
+        return False
+    ref = getattr(tool, "resource_ref", None)
+    source = getattr(ref, "source", None) if ref is not None else None
+    if source is not None:
+        return source in ("builtin", "native", "core", "system")
+    mod_path = str(getattr(tool, "handler_module_path", None) or "")
+    if mod_path:
+        return mod_path == "astrbot" or mod_path.startswith("astrbot.")
+    origin = str(getattr(tool, "origin", None) or "")
+    if origin:
+        return origin in ("builtin", "native", "core", "system", "local")
+    tool_mod = getattr(type(tool), "__module__", "") or ""
+    return tool_mod == "astrbot" or tool_mod.startswith("astrbot.")
+
+
 def _is_handoff_tool(tool: FunctionTool) -> bool:
-    return tool.name.startswith(_HANDOFF_TOOL_PREFIX)
+    return _is_native_subagent_tool(tool) or tool.name.startswith(_HANDOFF_TOOL_PREFIX)
 
 
 def _is_recursion_tool(tool: FunctionTool) -> bool:
-    return tool.name in _RECURSION_TOOL_NAMES
+    return tool.name in _RECURSION_TOOL_NAMES or _is_native_subagent_tool(tool)
 
 
 def _sanitize_child_toolset(tools: ToolSet | None) -> ToolSet | None:
@@ -110,8 +143,10 @@ def apply_main_tool_policy(
     - ``hide_native_tools=True``: keep only the five ``maid_*`` tools (plus any
       tools explicitly listed in ``native_tool_whitelist``) so the main model
       delegates to the maid instead of calling AstrBot native tools.
-    - Otherwise, when ``hide_transfer_tools=True``: drop all ``transfer_to_*``
-      handoff tools while keeping the maid tools and the rest of the native tools.
+    - Otherwise, when ``hide_transfer_tools=True``: drop AstrBot native handoff /
+      subagent delegation tools (``transfer_to_*`` on 4.29 and ``SUBAGENT_TOOL_NAMES``
+      such as ``spawn_agent`` / ``list_agents`` on 4.30+) plus ``maid_deliver_file``
+      while keeping the maid tools and the rest of the native tools.
     - Both flags off: keep everything else.
 
     The maid-only tools (``maid_report`` / ``maid_read``) are always removed.
@@ -140,28 +175,21 @@ def apply_main_tool_policy(
     return toolset
 
 
-def _get_builtin_file_tools(context: Context) -> dict[str, FunctionTool]:
-    """Resolve the AstrBot builtin file tools (read/write/edit) by class.
-
-    These are the same tools the main agent gets in local computer-use mode, so
-    they already carry the platform's permission/audit machinery.
-    """
-    tool_mgr = context.get_llm_tool_manager()
-    if tool_mgr is None:
+def _get_builtin_file_tools(context: Context | None = None) -> dict[str, FunctionTool]:
+    """Resolve the AstrBot builtin file tools (read/write/edit) across 4.29 and 4.30+."""
+    ct = get_computer_tools_module()
+    if ct is None:
         return {}
+    tool_mgr = (
+        context.get_llm_tool_manager()
+        if context is not None and hasattr(context, "get_llm_tool_manager")
+        else None
+    )
     result: dict[str, FunctionTool] = {}
     for class_name in _FILE_TOOL_CLASS_NAMES:
         cls = getattr(ct, class_name, None)
-        if cls is None:
-            continue
-        try:
-            tool = tool_mgr.get_builtin_tool(cls)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[大小姐模式] 获取内置文件工具失败: %s err=%s", class_name, exc
-            )
-            continue
-        if tool is not None and getattr(tool, "active", True):
+        tool = get_builtin_tool(cls, tool_mgr=tool_mgr)
+        if tool is not None:
             result[tool.name] = tool
     return result
 
@@ -169,63 +197,67 @@ def _get_builtin_file_tools(context: Context) -> dict[str, FunctionTool]:
 def build_child_toolset(
     context: Context,
     *,
-    handoff: HandoffTool,
+    selection: Any = _UNSET,
+    handoff: HandoffTool | None = None,
+    event: AstrMessageEvent | None = None,
     umo: str,
     agent_name: str,
     memory_agent_names: list[str] | None,
 ) -> ToolSet | None:
-    """Build a sanitized child toolset, reproducing AstrBot's handoff selection.
+    """Build a sanitized child toolset across AstrBot 4.29 and 4.30+.
 
-    Replicates ``FunctionToolExecutor._build_handoff_toolset``:
-    - ``tools=None`` means "all tools except handoffs", including runtime
-      computer-use tools.
-    - A list of names resolves registered + runtime tools.
-    - Empty list means no tools.
-
-    Then strips recursion/handoff tools and optionally augments with file tools
-    for memory-enabled agents.
+    - Accepts either explicit ``selection`` (4.30 ``WorkerSpec.tools``) or legacy
+      ``handoff`` (4.29 ``HandoffTool``).
+    - Respects session plugin availability (4.30 ``filter_tools``) and resolves
+      both legacy string names and 4.30 ``SourceSelectionGroup`` entries.
+    - Strips recursion/handoff/subagent tools, always provides worker-only tools
+      (``maid_report`` / ``maid_read``), and augments memory-enabled agents with
+      builtin file tools.
     """
     provider_settings = _load_provider_settings(context, umo)
-    runtime = str(provider_settings.get("computer_use_runtime", "local"))
-    tool_mgr = context.get_llm_tool_manager()
+    runtime = get_computer_use_runtime(provider_settings)
+    tool_mgr = context.get_llm_tool_manager() if hasattr(context, "get_llm_tool_manager") else None
     runtime_computer_tools = _get_runtime_computer_tools(runtime, tool_mgr, provider_settings)
 
-    raw_tools = getattr(handoff.agent, "tools", None)
-    toolset = ToolSet()
+    if selection is _UNSET:
+        raw_tools = getattr(getattr(handoff, "agent", None), "tools", None)
+    else:
+        raw_tools = selection
 
-    if raw_tools is None:
-        handoff_names = {
-            t.name for t in (tool_mgr.func_list if tool_mgr else []) if _is_handoff_tool(t)
-        }
-        full = tool_mgr.get_full_tool_set() if tool_mgr else ToolSet()
-        for registered in full.tools:
-            if registered.name in handoff_names:
-                continue
-            if getattr(registered, "active", True):
-                toolset.add_tool(registered)
-        for rt_tool in runtime_computer_tools.values():
-            toolset.add_tool(rt_tool)
-    elif raw_tools:
-        for item in raw_tools:
-            if isinstance(item, FunctionTool):
-                toolset.add_tool(item)
-                continue
-            name = str(item).strip()
-            if not name:
-                continue
-            registered = tool_mgr.get_func(name) if tool_mgr else None
-            if registered and getattr(registered, "active", True):
-                toolset.add_tool(registered)
-                continue
-            rt_tool = runtime_computer_tools.get(name)
-            if rt_tool is not None:
-                toolset.add_tool(rt_tool)
+    if tool_mgr is None:
+        full_set = ToolSet()
+    elif callable(getattr(tool_mgr, "get_registered_tools", None)):
+        # On AstrBot 4.30+, enumerate permission-guarded registrations before
+        # model-name deduplication so source-qualified selection and session
+        # filtering can still see shadowed same-name tools.
+        full_set = ToolSet(list(tool_mgr.get_registered_tools() or ()))
+    else:
+        full_set = tool_mgr.get_full_tool_set()
+    plugin_tools = filter_session_tools(event, full_set)
+    candidates: list[FunctionTool] = [
+        tool
+        for tool in plugin_tools.tools
+        if not _is_handoff_tool(tool)
+    ]
+    candidates.extend(runtime_computer_tools.values())
 
+    if event is not None and getattr(getattr(event, "platform_meta", None), "support_proactive_message", False):
+        send_tool = get_send_message_tool(tool_mgr=tool_mgr)
+        if send_tool is not None and all(t.name != send_tool.name for t in candidates):
+            candidates.append(send_tool)
+
+    selected = resolve_selected_tools(
+        raw_tools,
+        candidates,
+        tool_mgr=tool_mgr,
+        runtime_tools=runtime_computer_tools,
+    )
+    toolset = ToolSet(selected)
     sanitized = _sanitize_child_toolset(toolset)
 
     # 上报与按需读取是管家的工作方式本身，不受 subagent 的工具配置限制。
     for name in MAID_WORKER_ONLY_TOOL_NAMES:
-        worker_tool = tool_mgr.get_func(name) if tool_mgr else None
+        worker_tool = tool_mgr.get_func(name) if tool_mgr is not None else None
         if worker_tool is not None:
             sanitized = sanitized or ToolSet()
             sanitized.add_tool(worker_tool)
@@ -238,7 +270,7 @@ def build_child_toolset(
 
 def _augment_with_file_tools(
     toolset: ToolSet | None,
-    context: Context,
+    context: Context | None = None,
 ) -> ToolSet | None:
     file_tools = _get_builtin_file_tools(context)
     if not file_tools:
@@ -311,17 +343,16 @@ def _compression_settings(source: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_execution_settings(context: Context, umo: str) -> dict[str, Any]:
-    """子代理执行设置，兼容框架迁移前后的两种配置布局。
+    """子代理执行设置，兼容 AstrBot 4.27–4.29 与 4.30+ 配置布局。
 
-    框架把压缩设置从 ``provider_settings`` 迁进 ``agent_runner.config``，迁移会删掉
-    旧键；不同发行版本落在迁移前后，两套都要读。这里不调用框架内部模块，避免绑定
-    单一框架版本。
+    依次读取 ``agent.config``（4.30+）、``agent_runner.config``（4.29）与
+    ``provider_settings``（旧键回退）。
     """
     config = context.get_config(umo=umo)
     if not isinstance(config, dict):
         config = {}
     provider_settings = config.get("provider_settings") or {}
-    runner = (config.get("agent_runner") or {}).get("config") or {}
+    runner = get_agent_runner_config(config)
     misc = runner.get("misc") or {}
     compression = runner.get("compression") or {}
     settings = _compression_settings(compression or provider_settings)
@@ -337,44 +368,45 @@ def load_execution_settings(context: Context, umo: str) -> dict[str, Any]:
 
 def _get_runtime_computer_tools(
     runtime: str,
-    tool_mgr,
-    provider_settings: dict[str, Any],
+    tool_mgr: Any = None,
+    provider_settings: dict[str, Any] | None = None,
 ) -> dict[str, FunctionTool]:
-    """Replicate FunctionToolExecutor._get_runtime_computer_tools without
-    calling the private method."""
-    if tool_mgr is None:
+    """Resolve runtime computer-use tools across AstrBot 4.29 and 4.30+."""
+    if isinstance(tool_mgr, dict) and provider_settings is None:
+        provider_settings = tool_mgr
+        tool_mgr = None
+    settings = provider_settings if isinstance(provider_settings, dict) else {}
+
+    ct = get_computer_tools_module()
+    if ct is None:
         return {}
+
     booter = ""
-    sandbox_cfg = provider_settings.get("sandbox", {})
+    sandbox_cfg = settings.get("sandbox", {})
     if isinstance(sandbox_cfg, dict):
         booter = str(sandbox_cfg.get("booter", "") or "").lower()
 
-    def _get(cls) -> FunctionTool | None:
-        try:
-            return tool_mgr.get_builtin_tool(cls)
-        except Exception:  # noqa: BLE001
-            return None
+    if runtime == "sandbox":
+        class_names: tuple[str, ...] = _SANDBOX_TOOL_CLASS_NAMES
+        if booter == "cua":
+            class_names = (*class_names, *_CUA_TOOL_CLASS_NAMES)
+    elif runtime == "local":
+        shell_names = (
+            _LOCAL_SHELL_CLASS_NAMES_MODERN
+            if hasattr(ct, "LocalExecuteShellTool")
+            else _LOCAL_SHELL_CLASS_NAMES_LEGACY
+        )
+        class_names = (*shell_names, *_LOCAL_BASE_TOOL_CLASS_NAMES)
+    else:
+        return {}
 
     tools: dict[str, FunctionTool] = {}
-
-    def _add_tools(class_names: tuple[str, ...]) -> None:
-        for class_name in class_names:
-            cls = getattr(ct, class_name, None)
-            if cls is None:
-                continue
-            tool = _get(cls)
-            if tool is not None:
-                tools[tool.name] = tool
-
-    if runtime == "sandbox":
-        _add_tools(_SANDBOX_TOOL_CLASS_NAMES)
-        if booter == "cua":
-            _add_tools(_CUA_TOOL_CLASS_NAMES)
-        return tools
-    if runtime == "local":
-        _add_tools(_LOCAL_TOOL_CLASS_NAMES)
-        return tools
-    return {}
+    for class_name in class_names:
+        cls = getattr(ct, class_name, None)
+        tool = get_builtin_tool(cls, tool_mgr=tool_mgr)
+        if tool is not None:
+            tools[tool.name] = tool
+    return tools
 
 
 _UMO_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")

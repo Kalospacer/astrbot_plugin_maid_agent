@@ -43,6 +43,7 @@ RPC_ERROR_CODES = {
     "agent-preset-locked",
     "agent-preset-conflict",
     "agent-preset-not-found",
+    "agent-preset-not-allowed",
     "agent-preset-invalid",
     "agent-busy",
     "attachment-error",

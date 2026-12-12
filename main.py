@@ -1518,6 +1518,18 @@ class MaidAgent(Star):
                 reset_coro = getattr(result_build, "reset_coro", None)
                 reset_awaited = False
                 try:
+                    # Re-read effective policy after build_main_agent() returns so settings saved
+                    # while awaiting the build govern filtering, guidance rewriting, and runner.reset().
+                    self._sync_config_from_store()
+                    cfg = self.maid_mode_config
+                    send_tool_allowed = bool(
+                        send_tool is not None
+                        and send_tool_name
+                        and (
+                            not cfg.hide_native_tools
+                            or send_tool_name in cfg.native_tool_whitelist
+                        )
+                    )
                     # 沿用主会话一致的工具集顺序与过滤策略，不预置单工具 ToolSet 以保护 KV-Cache。
                     # 推迟 runner.reset() 到过滤之后，确保 skills_like 模式下原始可执行工具集与
                     # 轻量 schema 视图均基于同一份过滤结果派生。

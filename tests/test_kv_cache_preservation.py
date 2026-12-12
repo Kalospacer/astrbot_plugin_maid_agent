@@ -424,7 +424,11 @@ async def test_v429_relay_syncs_config_filters_skills_like_raw_tools_and_aligns_
     async def _fake_lock(_umo):
         yield
 
+    build_hook = {"on_build": None}
+
     async def _fake_build_main_agent(*, event, plugin_context, config, req, apply_reset: bool = True):
+        if callable(build_hook["on_build"]):
+            await build_hook["on_build"]()
         req.func_tool = _sample_tools()
         runner = _SkillsLikeRunner(req)
         reset_coro = runner.reset()
@@ -510,6 +514,31 @@ async def test_v429_relay_syncs_config_filters_skills_like_raw_tools_and_aligns_
         assert adv_2 == expected_show
         assert raw_2 == expected_show
         assert "send_message_to_user" in prompt_2
+
+        # (3) Enabling hide_native_tools with an empty whitelist WHILE build_main_agent() is suspended
+        #     still takes effect after build returns, filtering tools and rewriting guidance before reset().
+        async def _tighten_policy_during_build():
+            plugin.config = {
+                "hide_native_tools": True,
+                "hide_transfer_tools": True,
+                "native_tool_whitelist": [],
+            }
+            plugin.maid_mode_config = MaidModeConfig(
+                hide_native_tools=True,
+                hide_transfer_tools=True,
+                native_tool_whitelist=(),
+            )
+
+        build_hook["on_build"] = _tighten_policy_during_build
+        try:
+            assert await plugin._relay_report(task, report, "result", "key-429-mid-build-hide") is True
+        finally:
+            build_hook["on_build"] = None
+        adv_3, raw_3, prompt_3 = observed[-1]
+        assert adv_3 == ["maid_agent", "maid_send_message"]
+        assert raw_3 == ["maid_agent", "maid_send_message"]
+        assert "send_message_to_user" not in prompt_3
+        assert "不要调用任何工具" in prompt_3
     finally:
         db.close()
 

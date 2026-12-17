@@ -9,18 +9,19 @@ import {
 } from "@/ui/primitives/icons";
 import { useApp } from "@/hooks";
 import * as app from "@/store/app";
-import type { SettingsFieldSchema } from "@/types";
+import type { OrchestratorOptions, OrchestratorOverride, SettingsFieldSchema, SettingsNamespaceView } from "@/types";
 import css from "./SettingsDialog.module.css";
 
-/** 设置分区（DSH SettingsRoot nav 行）：代理女仆只有两个分区。 */
-type SectionId = "general" | "about";
+type SectionId = "general" | "overrides" | "about";
 
 const SECTIONS: { id: SectionId; label: string }[] = [
   { id: "general", label: "通用" },
+  { id: "overrides", label: "会话覆盖" },
   { id: "about", label: "关于" },
 ];
 
 function navIcon(id: SectionId) {
+  if (id === "overrides") return <IconThinkOutline16 size={16} />;
   if (id === "about") return <IconDataOutline16 size={16} />;
   return <IconSettingsOutline16 size={16} />;
 }
@@ -46,6 +47,226 @@ function createDispatchRule(source?: DispatchRuleDraft): DispatchRuleDraft {
     enabled: source?.enabled ?? true,
     instruction: source?.instruction ?? "",
   };
+}
+
+/** 输入分隔符时暂存原文，失焦后再按列表格式展示。 */
+function ListInput(props: {
+  id?: string;
+  hintId?: string;
+  values: string[];
+  onChange: (values: string[]) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  return (
+    <Input
+      id={props.id}
+      value={text ?? props.values.join(", ")}
+      aria-describedby={props.hintId}
+      placeholder={props.id ? "逗号分隔" : "也可手动输入工具名（逗号分隔）"}
+      onBlur={() => setText(null)}
+      onChange={(e) => {
+        setText(e.target.value);
+        props.onChange(e.target.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean));
+      }}
+    />
+  );
+}
+
+const PROVIDER_FIELDS = [
+  ["planner_provider_id", "规划模型"],
+  ["executor_provider_id", "执行模型"],
+] as const;
+
+function ProviderSelect(props: {
+  id: string;
+  hintId?: string;
+  options: string[];
+  value: string;
+  empty: string;
+  onChange: (id: string) => void;
+}) {
+  return (
+    <select
+      id={props.id}
+      className={css.select}
+      value={props.value}
+      aria-describedby={props.hintId}
+      onChange={(e) => props.onChange(e.target.value)}
+    >
+      <option value="">{props.empty}</option>
+      {props.value && !props.options.includes(props.value) && (
+        <option value={props.value} disabled>{props.value}（不在当前列表）</option>
+      )}
+      {props.options.filter(Boolean).map((id) => <option key={id} value={id}>{id}</option>)}
+    </select>
+  );
+}
+
+function OrchestratorOverrides({ settings }: { settings: SettingsNamespaceView }) {
+  const [options, setOptions] = useState<OrchestratorOptions>({ providers: [], umos: [] });
+  const [rows, setRows] = useState<OrchestratorOverride[] | null>(null);
+  const [umo, setUmo] = useState("");
+  const [draft, setDraft] = useState<OrchestratorOverride | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [optionsError, setOptionsError] = useState("");
+  const listId = useId();
+  const editor = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    app.listOrchestratorOverrides().then(setRows).catch((exc) => setError(exc.message));
+    app.getOrchestratorOptions().then(setOptions).catch((exc) => setOptionsError(exc.message));
+  }, []);
+
+  const global = settings.value;
+  const key = umo.trim();
+  const saved = rows?.find((row) => row.umo === key);
+  const value = draft ?? saved ?? {
+    umo: key,
+    enabled: null,
+    planner_provider_id: null,
+    executor_provider_id: null,
+    review_cadence: null,
+  };
+  const inherited = value.enabled === null && value.review_cadence === null
+    && value.planner_provider_id === null && value.executor_provider_id === null;
+  const providerIds = options.providers.length ? options.providers
+    : settings.schema.properties?.orchestrator_planner_provider_id?.options ?? [];
+  const planner = value.planner_provider_id ?? global.orchestrator_planner_provider_id;
+  const executor = value.executor_provider_id ?? global.orchestrator_executor_provider_id;
+
+  function selectUmo(next: string) {
+    setUmo(next);
+    if (next.trim() !== key) setDraft(null);
+    setNotice("");
+    setError("");
+  }
+
+  async function save(clear: boolean) {
+    if (!rows || !key || saving || (!clear && (inherited || !draft))) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      let updated: OrchestratorOverride | null = null;
+      if (clear) await app.clearOrchestratorOverride(key);
+      else updated = await app.setOrchestratorOverride(value);
+      const otherRows = rows.filter((row) => row.umo !== key);
+      setRows(updated ? [updated, ...otherRows] : otherRows);
+      setDraft(null);
+      setNotice(updated ? "已保存该会话的覆盖。" : "已清除覆盖，该会话将继承全局设置。");
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className={css.form}>
+      <div className={css.field}>
+        <span className={css.label}>主对话双模型编排 · 会话覆盖</span>
+        <span className={css.hint}>仅对指定会话生效。留空的项继承已保存的全局设置；工具范围始终使用全局设置。</span>
+      </div>
+      {optionsError && <span className={css.hint}>无法列出会话和模型，请手填 UMO。{optionsError}</span>}
+      {error && <div className="error-text" role="alert">{error}</div>}
+      {!rows && !error && <span className={css.hint}>正在读取会话覆盖…</span>}
+      {rows && (
+        <>
+          <form ref={editor} className={css.form} onSubmit={(e) => { e.preventDefault(); void save(false); }}>
+            <label className={css.field}>
+              <span className={css.label}>会话标识（UMO）</span>
+              <Input
+                list={listId}
+                autoComplete="off"
+                placeholder="从已有会话中选择，或手动输入完整 UMO"
+                value={umo}
+                disabled={saving}
+                onChange={(e) => selectUmo(e.target.value)}
+              />
+            </label>
+            <datalist id={listId}>
+              {[...new Set([...options.umos, ...rows.map((row) => row.umo)])].map((id) => <option key={id} value={id} />)}
+            </datalist>
+            {key && (
+              <fieldset className={css.ruleCard} disabled={saving} onChange={() => setNotice("")}>
+                <legend className={css.ruleTitle}>{saved ? "编辑覆盖" : "新增覆盖"}</legend>
+                <label className={css.field}>
+                  <span className={css.label}>双模型编排</span>
+                  <select
+                    className={css.select}
+                    value={value.enabled === null ? "" : String(value.enabled)}
+                    onChange={(e) => setDraft({ ...value, enabled: e.target.value === "" ? null : e.target.value === "true" })}
+                  >
+                    <option value="">继承全局（{global.orchestrator_enabled ? "开启" : "关闭"}）</option>
+                    <option value="true">开启</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+                {PROVIDER_FIELDS.map(([field, title]) => (
+                  <label key={field} className={css.field}>
+                    <span className={css.label}>{title}</span>
+                    <ProviderSelect
+                      id={`override-${field}`}
+                      options={providerIds}
+                      value={value[field] ?? ""}
+                      empty={`继承全局（${global[`orchestrator_${field}`] || "未选择"}）`}
+                      onChange={(id) => setDraft({ ...value, [field]: id || null })}
+                    />
+                  </label>
+                ))}
+                {Boolean(value.enabled ?? global.orchestrator_enabled) && (!planner || !executor || planner === executor) && (
+                  <span className={css.hint}>需选用两个不同的模型提供商，否则仍使用普通模式。</span>
+                )}
+                <label className={css.field}>
+                  <span className={css.label}>执行评审间隔（轮）</span>
+                  <Input
+                    type="number" min={0} step={1}
+                    value={value.review_cadence ?? ""}
+                    placeholder={`继承全局（${global.orchestrator_review_cadence}）`}
+                    onChange={(e) => setDraft({ ...value, review_cadence: e.target.value === "" ? null : Number(e.target.value) })}
+                  />
+                  <span className={css.hint}>留空继承全局，填 0 关闭周期评审。</span>
+                </label>
+                <div className={css.ruleActions}>
+                  {saved && <Button onClick={() => void save(true)}>清除覆盖</Button>}
+                  <Button type="submit" variant="primary" disabled={inherited || !draft}>
+                    {saving ? "保存中…" : "保存会话覆盖"}
+                  </Button>
+                </div>
+              </fieldset>
+            )}
+          </form>
+          {notice && <span className={css.hint} role="status">{notice}</span>}
+          <div className={css.ruleList}>
+            <span className={css.label}>已覆盖会话（{rows.length}）</span>
+            {rows.map((row) => (
+              <button
+                key={row.umo}
+                type="button"
+                disabled={saving}
+                className={css.overrideRow}
+                aria-pressed={row.umo === key}
+                onClick={() => {
+                  selectUmo(row.umo);
+                  editor.current?.scrollIntoView({ block: "start" });
+                }}
+              >
+                <span>{row.umo}</span>
+                <span className={css.hint}>
+                  {row.enabled === null ? "继承开关" : row.enabled ? "开启" : "关闭"}
+                  {" · 规划 "}{row.planner_provider_id ?? "继承"}
+                  {" · 执行 "}{row.executor_provider_id ?? "继承"}
+                  {" · 评审 "}{row.review_cadence === null ? "继承" : row.review_cadence ? `每 ${row.review_cadence} 轮` : "关闭"}
+                </span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
@@ -92,6 +313,11 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
   const properties = settings?.schema.properties ?? {};
 
   async function onSave() {
+    const cadence = value.orchestrator_review_cadence;
+    if (cadence !== undefined && (!Number.isSafeInteger(cadence) || Number(cadence) < 0)) {
+      setError("执行评审间隔必须是非负整数，填 0 关闭周期评审。");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -113,7 +339,7 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
             设置
           </div>
           <div className={css.navList}>
-            {SECTIONS.map((row) => (
+            {SECTIONS.filter((row) => row.id !== "overrides" || "orchestrator_enabled" in value).map((row) => (
               <button
                 key={row.id}
                 type="button"
@@ -250,7 +476,16 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
                     return (
                       <div key={key} className={css.field}>
                         <label className={css.label} htmlFor={inputId}>{label}</label>
-                        {isListField && stringOptions.length > 0 ? (
+                        {PROVIDER_FIELDS.some(([field]) => key === `orchestrator_${field}`) ? (
+                          <ProviderSelect
+                            id={inputId}
+                            hintId={meta.hint ? hintId : undefined}
+                            options={stringOptions}
+                            value={String(current ?? "")}
+                            empty={stringOptions.length ? "未选择" : "暂无可用的对话提供商"}
+                            onChange={(id) => setDraft({ ...value, [key]: id })}
+                          />
+                        ) : isListField && stringOptions.length > 0 ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             <select
                               id={inputId}
@@ -291,18 +526,9 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
                                 ))}
                               </div>
                             ) : null}
-                            <Input
-                              value={selectedList.join(", ")}
-                              placeholder="也可手动输入工具名（逗号分隔）"
-                              onChange={(e) =>
-                                setDraft({
-                                  ...value,
-                                  [key]: String(e.target.value)
-                                    .split(",")
-                                    .map((s) => s.trim())
-                                    .filter(Boolean),
-                                })
-                              }
+                            <ListInput
+                              values={selectedList}
+                              onChange={(items) => setDraft({ ...value, [key]: items })}
                             />
                           </div>
                         ) : stringOptions.length > 0 ? (
@@ -319,27 +545,18 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
                             {stringOptions.map((option) => <option key={option} value={option}>{option}</option>)}
                           </select>
                         ) : isListField ? (
-                          <Input
+                          <ListInput
                             id={inputId}
-                            value={Array.isArray(current) ? current.join(", ") : String(current ?? "")}
-                            placeholder="逗号分隔"
-                            aria-describedby={meta.hint ? hintId : undefined}
-                            onChange={(e) =>
-                              setDraft({
-                                ...value,
-                                [key]: String(e.target.value)
-                                  .split(",")
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              })
-                            }
+                            hintId={meta.hint ? hintId : undefined}
+                            values={selectedList}
+                            onChange={(items) => setDraft({ ...value, [key]: items })}
                           />
                         ) : typeof current === "number" || meta.type === "int" || meta.type === "float" ? (
                           <Input
                             id={inputId}
                             type="number"
                             step={meta.type === "float" ? "any" : 1}
-                            min={key === "max_workers" ? 1 : key === "session_idle_timeout_hours" ? 0.1 : undefined}
+                            min={key === "orchestrator_review_cadence" ? 0 : key === "max_workers" ? 1 : key === "session_idle_timeout_hours" ? 0.1 : undefined}
                             max={key === "max_workers" ? 16 : undefined}
                             value={String(current)}
                             aria-describedby={meta.hint ? hintId : undefined}
@@ -368,6 +585,8 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
                   })}
                 {error ? <p className="error-text">{error}</p> : null}
               </div>
+            ) : activeId === "overrides" && settings ? (
+              <OrchestratorOverrides settings={settings} />
             ) : (
               <div className={css.form}>
                 <div className={css.aboutRow}>

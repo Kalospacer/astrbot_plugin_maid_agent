@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from inspect import isawaitable
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from quart import jsonify, make_response, request
@@ -18,7 +20,16 @@ from quart import jsonify, make_response, request
 from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Star, StarTools
+from astrbot.core.astr_agent_run_util import run_agent
+from astrbot.core.message.components import File, Image, Record, Reply, Video
+from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
+from astrbot.core.pipeline.context import PipelineContext, call_event_hook
+from astrbot.core.pipeline.process_stage import follow_up
+from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+from astrbot.core.star.session_llm_manager import SessionServiceManager
+from astrbot.core.star.star_handler import EventType
 from astrbot.core.utils.history_saver import persist_agent_history
+from astrbot.core.utils.session_lock import session_lock_manager
 
 from .config import (
     ConfigValidationError,
@@ -39,6 +50,7 @@ from .constants import (
     MAID_TASK_STOP_TOOL_NAME,
     MAID_TOOL_NAMES,
     MAID_WORKER_ONLY_TOOL_NAMES,
+    ORCHESTRATOR_TOOL_NAMES,
     PLUGIN_DATA_DIR_NAME,
 )
 from .harness import contracts as c
@@ -67,6 +79,13 @@ from .harness.store import SessionStore
 from .harness.tasks import HUMAN_ACTION_MAX_CHARS, MAID_REPORT_STATES
 from .katex_fonts import materialize_katex_fonts
 from .maid_dispatcher import ensure_default_subagent
+from .orchestrator.controller import OrchestratorController
+from .orchestrator.store import (
+    OrchestratorOverride,
+    OrchestratorOverrideStore,
+    provider_ids,
+    resolve_effective_orchestrator_config,
+)
 from .toolset_adapter import apply_main_tool_policy
 
 __version__ = "2.1.2"
@@ -194,7 +213,14 @@ class MaidAgent(Star):
         )
         self.registry.on_wake = self._wake_main_agent
         self.chat_runtime = ChatRuntime(self)
-        self.api = ApiProxy(store=self.store, registry=self.registry, config_holder=_ConfigHolder(self))
+        self.orchestrator_store = OrchestratorOverrideStore(self.db)
+        self.api = ApiProxy(
+            store=self.store,
+            registry=self.registry,
+            config_holder=_ConfigHolder(self),
+            orchestrator_store=self.orchestrator_store,
+            plugin_context=self.context,
+        )
 
 
     async def initialize(self) -> None:
@@ -593,17 +619,22 @@ class MaidAgent(Star):
     def _refresh_tool_whitelist_schema_options(self) -> list[str]:
         """将当前可用工具名列表实时写入本地 schema 缓存与 AstrBot 插件配置 schema.options。"""
         options = self._collect_available_tool_names()
-        schema_cache = _load_settings_schema()
-        if isinstance(schema_cache, dict) and isinstance(
-            schema_cache.get("native_tool_whitelist"), dict
-        ):
-            schema_cache["native_tool_whitelist"]["options"] = options
-
-        cfg_schema = getattr(self.config, "schema", None)
-        if isinstance(cfg_schema, dict) and isinstance(
-            cfg_schema.get("native_tool_whitelist"), dict
-        ):
-            cfg_schema["native_tool_whitelist"]["options"] = options
+        cfg = self.maid_mode_config
+        candidates = set(options) | MAID_TOOL_NAMES | set(cfg.orchestrator_plan_tools) | set(cfg.orchestrator_exec_tools)
+        phase_options = sorted(candidates - MAID_WORKER_ONLY_TOOL_NAMES - ORCHESTRATOR_TOOL_NAMES)
+        providers = provider_ids(self.context)
+        choices = {
+            "native_tool_whitelist": options,
+            "orchestrator_plan_tools": phase_options,
+            "orchestrator_exec_tools": phase_options,
+            "orchestrator_planner_provider_id": providers,
+            "orchestrator_executor_provider_id": providers,
+        }
+        for schema in (_load_settings_schema(), getattr(self.config, "schema", None)):
+            if isinstance(schema, dict):
+                for key, values in choices.items():
+                    if isinstance(schema.get(key), dict):
+                        schema[key]["options"] = values
         return options
 
     def _schedule_delayed_tool_options_refresh(self) -> None:
@@ -621,6 +652,218 @@ class MaidAgent(Star):
             asyncio.create_task(_delayed(), name="maid-refresh-tool-options")
         )
 
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-sys.maxsize + 10)
+    async def orchestrate_main_chat(self, event):
+        """Run after other plugins and commands; leave delivery to AstrBot's pipeline."""
+        if (
+            not event.is_at_or_wake_command
+            or event._has_send_oper
+            or event.call_llm
+            or event.is_stopped()
+            or event.get_extra("handlers_parsed_params")
+            or event.get_extra("irmia_wake")
+            or event.get_extra("_maid_relay")
+            or type(event).__name__ in {"HeartbeatWakeEvent", "CronMessageEvent"}
+        ):
+            return
+        self._sync_config_from_store()
+        umo = event.unified_msg_origin
+        config = resolve_effective_orchestrator_config(
+            self.maid_mode_config, self.orchestrator_store.get(umo)
+        )
+        if not config.active:
+            return
+        providers = {p.meta().id: p for p in self.context.get_all_providers()}
+        planner = providers.get(config.planner_provider_id)
+        executor = providers.get(config.executor_provider_id)
+        if planner is None or executor is None or planner is executor:
+            return
+        conf = self.context.get_config(umo=umo)
+        settings = conf["provider_settings"]
+        if not settings.get("enable", True) or not await SessionServiceManager.should_process_llm_request(event):
+            return
+        prefix = settings.get("wake_prefix", "")
+        for wake in conf.get("wake_prefix", ()):
+            prefix = prefix.removeprefix(wake)
+        if not event.get_extra("provider_request") and (
+            not event.message_str.startswith(prefix)
+            or (
+                not event.message_str.strip()
+                and not any(isinstance(c, (Image, File, Record, Video, Reply)) for c in event.message_obj.message)
+            )
+        ):
+            return
+        if any(
+            host in (provider.provider_config.get("api_base") or "")
+            for provider in (planner, executor)
+            for host in internal.decoded_blocked
+        ):
+            event.call_llm = True
+            yield event.plain_result("编排提供商地址被 AstrBot 安全策略拦截。")
+            return
+
+        capture = follow_up.try_capture_follow_up(event)
+        consumed = activated = typing = False
+        try:
+            if capture:
+                consumed, activated = await follow_up.prepare_follow_up_capture(capture)
+                if consumed:
+                    event.set_extra("_follow_up_captured", {"target_run_id": capture.target_run_id})
+                    event.stop_event()
+                    return
+            typing = True
+            try:
+                await event.send_typing()
+            except Exception:
+                logger.warning("[maid] 无法发送输入状态", exc_info=True)
+            if await call_event_hook(event, EventType.OnWaitingLLMRequestEvent):
+                return
+            async with session_lock_manager.acquire_lock(umo):
+                stage = internal.InternalAgentSubStage()
+                await stage.initialize(PipelineContext(
+                    astrbot_config=conf,
+                    plugin_manager=SimpleNamespace(context=self.context),
+                    astrbot_config_id="",
+                ))
+                streaming = event.get_extra("enable_streaming")
+                cfg = replace(
+                    stage.main_agent_cfg,
+                    provider_wake_prefix=prefix,
+                    streaming_response=stage.streaming_response if streaming is None else bool(streaming),
+                    # Full schemas give one model invocation per step; neither phase may
+                    # silently fall back to a third provider or re-query an unfiltered tool.
+                    tool_schema_mode="full",
+                    fallback_provider_ids=[],
+                )
+                build = await self._build_orchestrated_request(event, cfg, planner)
+                if build is None:
+                    if not event.is_stopped() and (error := event.get_extra(internal.LLM_ERROR_MESSAGE_EXTRA_KEY)):
+                        yield event.plain_result(str(error))
+                    return
+                controller = OrchestratorController(
+                    build.agent_runner,
+                    config,
+                    planner,
+                    executor,
+                    stage.max_step,
+                    fallback_max_context_tokens=cfg.fallback_max_context_tokens,
+                )
+                follow_up.register_active_runner(umo, controller.proxy)
+                try:
+                    # 4.28 skips result decoration and after_message_sent on raw streams.
+                    # AstrMia needs the complete chain for [SILENT] and tool-reply reflow.
+                    as_text = (
+                        event.get_extra("irmia_final_llm_resp") is not None
+                        or event.get_extra("enable_streaming") is False
+                        or (
+                            stage.unsupported_streaming_strategy == "turn_off"
+                            and not event.platform_meta.support_streaming_message
+                        )
+                    )
+                    responses = run_agent(
+                        controller,
+                        max_step=controller.max_steps + 1,
+                        show_tool_use=stage.show_tool_use,
+                        show_tool_call_result=stage.show_tool_call_result,
+                        stream_to_general=as_text,
+                        show_reasoning=stage.show_reasoning,
+                        buffer_intermediate_messages=stage.buffer_intermediate_messages,
+                    )
+                    if controller.streaming and not as_text:
+                        event.set_result(
+                            MessageEventResult()
+                            .set_result_content_type(ResultContentType.STREAMING_RESULT)
+                            .set_async_stream(responses)
+                        )
+                        yield
+                    else:
+                        async for _ in responses:
+                            if event.get_result() is not None:
+                                yield
+                    await controller.persist(self.context.conversation_manager, event)
+                finally:
+                    controller.proxy.drain(consume=False)
+                    follow_up.unregister_active_runner(umo, controller.proxy)
+        except Exception:
+            logger.exception("[maid] 主会话编排失败")
+            if not event.is_stopped() and not event._has_send_oper:
+                yield event.plain_result("主会话编排失败，请检查提供商配置和插件日志。")
+        finally:
+            event.call_llm = True
+            if typing:
+                try:
+                    await event.stop_typing()
+                except Exception:
+                    logger.warning("[maid] 无法停止输入状态", exc_info=True)
+            if capture:
+                await follow_up.finalize_follow_up_capture(
+                    capture, activated=activated, consumed_marked=consumed
+                )
+
+    async def _build_orchestrated_request(self, event, cfg, planner):
+        # In 4.28.0 build_main_agent collects media internally. 4.28.1 moves this
+        # work to the stage and prepares any hook-added images a second time.
+        req = None
+        image_options = None
+        if hasattr(internal, "collect_initial_request"):
+            req, quote = await internal.collect_initial_request(event, self.context, cfg)
+            if req is None:
+                return None
+            settings = cfg.provider_settings
+            options = settings.get("image_compress_options")
+            if not isinstance(options, dict):
+                options = {}
+            quality = options.get("quality")
+            if type(quality) is not int:
+                quality = internal.IMAGE_COMPRESS_DEFAULT_QUALITY
+            size = internal.normalize_model_image_max_size(options.get("max_size"))
+            sandbox = settings.get("sandbox")
+            pixel_mode = (
+                settings.get("computer_use_runtime") == "sandbox"
+                and isinstance(sandbox, dict)
+                and sandbox.get("booter") == "cua"
+            )
+            image_options = {
+                "enabled": settings.get("image_compress_enabled", True) is not False,
+                "max_size": 1_000_000 if pixel_mode else size,
+                "quality": min(max(quality, 1), 100),
+                "output_dir": Path(internal.get_astrbot_temp_path()),
+                "prepared": {},
+                "montage_max_size": size,
+            }
+            supports = internal._provider_supports_modality(planner, "image")
+            caption_id = settings.get("default_image_caption_provider_id") or ""
+            if supports or not caption_id or (req.conversation and req.image_urls):
+                quote = None
+            await internal.prepare_request_images(req, event, quote_image_ref=quote, **image_options)
+            await internal._process_quote_message(
+                event, req, caption_id, self.context,
+                internal._get_quoted_message_parser_settings(settings),
+                main_provider_supports_image=supports,
+                skip_quote_image_caption=bool(req.conversation and req.image_urls),
+                image_ref=image_options["prepared"].get(quote) if quote else None,
+            )
+        build = await internal.build_main_agent(
+            event=event, plugin_context=self.context, config=cfg,
+            provider=planner, req=req, apply_reset=False,
+        )
+        if build is None:
+            return None
+        reset = build.reset_coro
+        try:
+            event.set_extra("_maid_orchestrator_active", True)
+            req = build.provider_request
+            if await call_event_hook(event, EventType.OnLLMRequestEvent, req):
+                return None
+            if image_options is not None:
+                await internal.prepare_request_images(req, event, **image_options)
+            if reset:
+                await reset
+            return build
+        finally:
+            if reset:
+                reset.close()
+
     @filter.on_llm_request()
     async def _on_main_llm_request(self, _event, req) -> None:
         """主模型（大小姐）请求的 maid 模式处理：工具可见性策略 + 原始请求 dump。
@@ -634,12 +877,16 @@ class MaidAgent(Star):
         self._refresh_tool_whitelist_schema_options()
         cfg = self.maid_mode_config
         if req.func_tool is not None:
-            apply_main_tool_policy(
-                req.func_tool,
-                hide_native_tools=cfg.hide_native_tools,
-                hide_transfer_tools=cfg.hide_transfer_tools,
-                native_tool_whitelist=cfg.native_tool_whitelist,
-            )
+            if _event.get_extra("_maid_orchestrator_active"):
+                for name in MAID_WORKER_ONLY_TOOL_NAMES:
+                    req.func_tool.remove_tool(name)
+            else:
+                apply_main_tool_policy(
+                    req.func_tool,
+                    hide_native_tools=cfg.hide_native_tools,
+                    hide_transfer_tools=cfg.hide_transfer_tools,
+                    native_tool_whitelist=cfg.native_tool_whitelist,
+                )
         if req.func_tool is not None and any(
             req.func_tool.get_tool(name) is not None
             for name in (MAID_AGENT_TOOL_NAME, MAID_SEND_MESSAGE_TOOL_NAME)
@@ -1033,6 +1280,86 @@ class MaidAgent(Star):
             return self._json_outcome({"status": status, **result})
         except (OSError, ValueError) as exc:
             return self._json_outcome({"status": "error", "error": str(exc)})
+
+    @filter.command_group("orch")
+    def orch(self):
+        """主会话编排：status / on / off / inherit / planner / executor / cadence / reset。"""
+
+    def _orch_status(self, event) -> str:
+        self._sync_config_from_store()
+        local = self.orchestrator_store.get(event.unified_msg_origin)
+        config = resolve_effective_orchestrator_config(self.maid_mode_config, local)
+        available = set(provider_ids(self.context))
+        active = config.active and {config.planner_provider_id, config.executor_provider_id} <= available
+        mode = "双模型" if active else "单模型"
+        if config.enabled and not active:
+            mode += "（模型相同、未指定或不可用）"
+        switch = "继承" if not local or local.enabled is None else "开启" if local.enabled else "关闭"
+        cadence = f"{config.review_cadence} 轮" if config.review_cadence else "关闭"
+        return (
+            f"当前会话：{mode}，开关：{switch}\n"
+            f"规划：{config.planner_provider_id or '未指定'}\n"
+            f"执行：{config.executor_provider_id or '未指定'}\n"
+            f"周期评审：{cadence}"
+        )
+
+    def _orch_change(self, event, **patch):
+        umo = event.unified_msg_origin
+        current = self.orchestrator_store.get(umo) or OrchestratorOverride()
+        try:
+            updated = replace(current, **patch)
+        except ValueError as exc:
+            return event.plain_result(str(exc))
+        for field, value in patch.items():
+            if field.endswith("_provider_id") and value and value not in provider_ids(self.context):
+                return event.plain_result("未找到该对话提供商，请使用可用的 Provider ID。")
+        self.orchestrator_store.set(umo, updated)
+        return event.plain_result(self._orch_status(event))
+
+    @orch.command("status")
+    async def orch_status(self, event):
+        yield event.plain_result(self._orch_status(event))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("on")
+    async def orch_on(self, event):
+        yield self._orch_change(event, enabled=True)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("off")
+    async def orch_off(self, event):
+        yield self._orch_change(event, enabled=False)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("inherit")
+    async def orch_inherit(self, event):
+        yield self._orch_change(event, enabled=None)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("planner")
+    async def orch_planner(self, event, value: str):
+        yield self._orch_change(event, planner_provider_id=None if value == "inherit" else value)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("executor")
+    async def orch_executor(self, event, value: str):
+        yield self._orch_change(event, executor_provider_id=None if value == "inherit" else value)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("cadence")
+    async def orch_cadence(self, event, value: str):
+        try:
+            cadence = None if value == "inherit" else int(value)
+        except ValueError:
+            yield event.plain_result("用法：/orch cadence 非负整数（0 关闭）或 inherit")
+            return
+        yield self._orch_change(event, review_cadence=cadence)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @orch.command("reset")
+    async def orch_reset(self, event):
+        self.orchestrator_store.clear(event.unified_msg_origin)
+        yield event.plain_result(self._orch_status(event))
 
     @filter.command_group("maid")
     def maid(self):

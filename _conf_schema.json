@@ -1,4 +1,47 @@
 {
+  "orchestrator_enabled": {
+    "description": "启用主对话双模型编排",
+    "hint": "双模型生效时，阶段工具选择取代隐藏主模型原生工具。",
+    "type": "bool",
+    "default": false
+  },
+  "orchestrator_planner_provider_id": {
+    "description": "规划模型",
+    "hint": "选择对话提供商。未选或两者相同则使用普通模式。",
+    "type": "string",
+    "default": "",
+    "options": []
+  },
+  "orchestrator_executor_provider_id": {
+    "description": "执行模型",
+    "hint": "选择执行计划的对话提供商。",
+    "type": "string",
+    "default": "",
+    "options": []
+  },
+  "orchestrator_review_cadence": {
+    "description": "执行评审间隔",
+    "hint": "每运行多少轮执行模型交回规划模型评审。0 表示关闭周期评审。",
+    "type": "int",
+    "default": 5
+  },
+  "orchestrator_plan_tools": {
+    "description": "规划工具",
+    "hint": "仅选择可信的只读工具。留空仅可交接；不会检查工具内部行为。",
+    "type": "list",
+    "default": [
+      "astrbot_file_read_tool",
+      "astrbot_grep_tool"
+    ],
+    "options": []
+  },
+  "orchestrator_exec_tools": {
+    "description": "执行工具",
+    "hint": "留空允许当前会话全部可用工具；选中后只允许所选工具。",
+    "type": "list",
+    "default": [],
+    "options": []
+  },
   "allowed_agent_names": {
     "description": "允许调度的子智能体白名单",
     "hint": "此列表同时决定默认子智能体和控制台可选的子智能体。模型工具不要求填写名称。",

@@ -85,7 +85,18 @@ ${code}`;
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   base: "./",
-  plugins: [react(), injectBridgeSdk(), stripCrossorigin(), katexFontsExternal(), appendCjkFontFace()],
+  plugins: [
+    react(), injectBridgeSdk(), stripCrossorigin(), katexFontsExternal(), appendCjkFontFace(),
+    {
+      name: "maid-console-escape-template-tabs",
+      enforce: "post",
+      generateBundle(_, bundle) {
+        // Markdown 的空白字符表含行尾制表符。转义而非删除，保留分词行为。
+        const js = bundle["assets/console.js"];
+        if (js?.type === "chunk") js.code = js.code.replace(/`\t(?=\n\\f\\r )/g, "`\\t");
+      },
+    },
+  ],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

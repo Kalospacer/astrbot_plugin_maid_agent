@@ -16,9 +16,12 @@ from typing import Any
 from ._log import logger
 from .contracts import now_ms
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_OVERRIDE_TABLE = """CREATE TABLE IF NOT EXISTS orchestrator_overrides (
+    umo TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
+);"""
 
-_SCHEMA = """
+_SCHEMA = _OVERRIDE_TABLE + """
 CREATE TABLE sessions (id TEXT PRIMARY KEY, header TEXT NOT NULL, meta TEXT NOT NULL);
 CREATE TABLE session_events (
     session_id TEXT NOT NULL, seq INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (session_id, seq)
@@ -96,6 +99,10 @@ class Database:
         if version == 0 and not has_tables:
             self.connection.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
             logger.info("[maid] 数据库已创建: %s (schema %d)", path, SCHEMA_VERSION)
+        elif version == 1:
+            with self.transaction():
+                self.execute(_OVERRIDE_TABLE)
+                self.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             self.close()
             raise RuntimeError(f"数据库 schema 版本 {version} 不受支持（需要 {SCHEMA_VERSION}）: {path}")

@@ -156,6 +156,20 @@ export type PromptContentPart =
   | { type: "image"; mediaType: string; data: string; name?: string }
   | { type: "file"; attachment: FileAttachmentRef };
 
+export interface OrchestratorOptions {
+  providers: string[];
+  umos: string[];
+}
+
+/** null 继承全局值；false 与 0 均是有效的会话覆盖。 */
+export interface OrchestratorOverride {
+  umo: string;
+  enabled: boolean | null;
+  planner_provider_id: string | null;
+  executor_provider_id: string | null;
+  review_cadence: number | null;
+}
+
 export interface SettingsFieldSchema {
   description?: string;
   hint?: string;

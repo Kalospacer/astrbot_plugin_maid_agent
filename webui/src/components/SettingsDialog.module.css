@@ -286,3 +286,50 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+.overrideRow {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--maid-alias-border-l2);
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  color: var(--maid-alias-label-primary);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.overrideRow:hover { background: var(--maid-alias-interactive-bg-hover); }
+.overrideRow[aria-pressed="true"] { border-color: var(--maid-alias-brand-primary); }
+
+.form, .field, .select {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 600px) {
+  .panel {
+    flex-direction: column;
+    max-width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    border-radius: 20px;
+  }
+
+  .nav {
+    width: auto;
+    gap: 10px;
+    padding: 18px 16px 0;
+  }
+
+  .navTitle { padding-left: 4px; }
+  .navList { flex-direction: row; }
+  .navCell { padding: 6px 9px; gap: 4px; font-size: 13px; }
+  .header { position: absolute; top: 0; right: 0; padding-top: 14px; }
+  .content { min-height: 0; }
+  .options { padding: 14px 16px; }
+  .footer { padding: 0 16px 14px; }
+}

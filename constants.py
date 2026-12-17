@@ -42,3 +42,9 @@ DISPATCHED_NEXT_STEP = (
     "delivered back to you automatically as a new turn — you never fetch it."
 )
 
+EXIT_PLAN_MODE_TOOL_NAME = 'exit_plan_mode'
+ENTER_PLAN_MODE_TOOL_NAME = 'enter_plan_mode'
+ORCHESTRATOR_TOOL_NAMES = frozenset({EXIT_PLAN_MODE_TOOL_NAME, ENTER_PLAN_MODE_TOOL_NAME})
+DEFAULT_ORCHESTRATOR_PLAN_TOOLS = ('astrbot_file_read_tool', 'astrbot_grep_tool')
+DEFAULT_ORCHESTRATOR_REVIEW_CADENCE = 5
+MAX_ORCHESTRATOR_HANDOFFS = 6

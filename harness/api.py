@@ -8,9 +8,11 @@ web api 处理器消费 StreamHub。
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict, replace
 
 from ..config import ConfigValidationError
 from ..constants import DASHBOARD_UMO
+from ..orchestrator.store import OrchestratorOverride, OrchestratorOverrideStore, provider_ids
 from . import contracts as c
 from ._log import logger
 from .context_state import ContextState
@@ -21,6 +23,12 @@ from .store import new_session_id
 SETTINGS_NS = "maid"
 
 SETTINGS_KEYS = {
+    "orchestrator_enabled",
+    "orchestrator_planner_provider_id",
+    "orchestrator_executor_provider_id",
+    "orchestrator_review_cadence",
+    "orchestrator_plan_tools",
+    "orchestrator_exec_tools",
     "allowed_agent_names",
     "default_agent_name",
     "hide_native_tools",
@@ -49,10 +57,14 @@ class ApiProxy:
         store,
         registry,
         config_holder,
+        orchestrator_store: OrchestratorOverrideStore | None = None,
+        plugin_context=None,
     ):
         self.store = store
         self.registry = registry
         self.config_holder = config_holder
+        self.orchestrator_store = orchestrator_store
+        self.plugin_context = plugin_context
         self.methods = {
             "session.list": self.session_list,
             "session.search": self.session_search,
@@ -76,6 +88,10 @@ class ApiProxy:
             "settings.replace": self.settings_replace,
             "settings.mutate": self.settings_mutate,
             "host.describe": self.host_describe,
+            "orchestrator.providers": self.orchestrator_providers,
+            "orchestrator.overrides.list": self.orchestrator_list,
+            "orchestrator.overrides.set": self.orchestrator_set,
+            "orchestrator.overrides.clear": self.orchestrator_clear,
         }
         self._settings_revision = 1
 
@@ -541,6 +557,64 @@ class ApiProxy:
             driver.agent_name = preset
         return {"agentPreset": preset}
 
+
+    def _overrides(self) -> OrchestratorOverrideStore:
+        if self.orchestrator_store is None:
+            raise bad_request("未连接会话编排存储。")
+        return self.orchestrator_store
+
+    async def orchestrator_providers(self, _payload: dict) -> dict:
+        umos = self._overrides().known_umos()
+        manager = getattr(self.plugin_context, "conversation_manager", None)
+        if manager is not None:
+            page = 1
+            try:
+                while True:
+                    rows, total = await manager.get_filtered_conversations(
+                        page=page, page_size=200, include_history=False
+                    )
+                    umos.update(row.user_id for row in rows if row.user_id)
+                    if not rows or page * 200 >= total:
+                        break
+                    page += 1
+            except Exception as exc:  # 自动枚举不可用时仍允许手填
+                logger.warning("[maid] 无法获取 AstrBot 会话列表: %s", exc)
+        return {"providers": provider_ids(self.plugin_context), "umos": sorted(umos)}
+
+    async def orchestrator_list(self, _payload: dict) -> dict:
+        return {
+            "overrides": [
+                {"umo": key, **asdict(value)}
+                for key, value in self._overrides().list_all().items()
+            ]
+        }
+
+    async def orchestrator_set(self, payload: dict) -> dict:
+        store = self._overrides()
+        patch = dict(payload)
+        umo = patch.pop("umo", None)
+        try:
+            current = store.get(umo) or OrchestratorOverride()
+            if not patch or patch.keys() - asdict(current).keys():
+                raise ValueError("请指定有效的会话编排字段。")
+            updated = replace(current, **patch)
+            store.set(umo, updated)
+        except ValueError as exc:
+            raise bad_request(str(exc)) from exc
+        return {
+            "override": (
+                {"umo": umo.strip(), **asdict(updated)}
+                if updated != OrchestratorOverride()
+                else None
+            )
+        }
+
+    async def orchestrator_clear(self, payload: dict) -> dict:
+        try:
+            self._overrides().clear(payload.get("umo"))
+        except ValueError as exc:
+            raise bad_request(str(exc)) from exc
+        return {"cleared": True}
 
     def _settings_view(self) -> dict:
         value = self.config_holder.get_config()

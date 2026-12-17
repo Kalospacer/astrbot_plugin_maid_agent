@@ -7,6 +7,8 @@ import type {
   HistoryEntry,
   HostFrame,
   MuxFrame,
+  OrchestratorOptions,
+  OrchestratorOverride,
   PromptContentPart,
   QueuedInboxItem,
   SessionEvent,
@@ -500,6 +502,24 @@ export async function loadModels(sessionId: SessionId): Promise<void> {
 export async function selectModel(sessionId: SessionId, provider: string): Promise<void> {
   await call("session.selectModel", { sessionId, provider });
   await loadModels(sessionId);
+}
+
+export function getOrchestratorOptions(): Promise<OrchestratorOptions> {
+  return call<OrchestratorOptions>("orchestrator.providers", {});
+}
+
+export async function listOrchestratorOverrides(): Promise<OrchestratorOverride[]> {
+  const { overrides } = await call<{ overrides: OrchestratorOverride[] }>("orchestrator.overrides.list", {});
+  return overrides;
+}
+
+export async function setOrchestratorOverride(row: OrchestratorOverride): Promise<OrchestratorOverride | null> {
+  const { override } = await call<{ override: OrchestratorOverride | null }>("orchestrator.overrides.set", { ...row });
+  return override;
+}
+
+export async function clearOrchestratorOverride(umo: string): Promise<void> {
+  await call("orchestrator.overrides.clear", { umo });
 }
 
 export async function saveSettings(patch: Record<string, unknown>): Promise<void> {

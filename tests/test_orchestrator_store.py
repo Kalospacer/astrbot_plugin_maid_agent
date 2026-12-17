@@ -36,20 +36,27 @@ def test_upgrade(tmp_path):
     cfg = load_maid_mode_config(
         {
             "orchestrator_enabled": True,
-            "orchestrator_planner_provider_id": " a ",
-            "orchestrator_executor_provider_id": "a",
+            "orchestrator_planner_provider_id": "ignored-legacy",
+            "orchestrator_executor_provider_id": "",
             "orchestrator_plan_tools": [],
         }
     )
     assert not resolve_effective_orchestrator_config(cfg, None).active
-    store.set("old", OrchestratorOverride(executor_provider_id="b", review_cadence=0))
+    store.set("old", OrchestratorOverride(executor_provider_id=" b ", review_cadence=0))
     result = resolve_effective_orchestrator_config(cfg, store.get("old"))
     assert (
         result.active
+        and result.executor_provider_id == "b"
         and not result.plan_tools
         and not result.exec_tools
         and result.review_cadence == 0
     )
+    # 兼容老表 JSON 中可能残留的 planner_provider_id 字段
+    db.execute(
+        "UPDATE orchestrator_overrides SET value=? WHERE umo='old'",
+        ('{"enabled": true, "planner_provider_id": "old_p", "executor_provider_id": "b", "review_cadence": 0}',),
+    )
+    assert store.get("old") == OrchestratorOverride(enabled=True, executor_provider_id="b", review_cadence=0)
     store.clear("old")
     assert not store.list_all()
     db.close()
@@ -88,7 +95,6 @@ async def test_rpc_overrides_preserve_false_zero_and_inheritance(tmp_path):
             {
                 "umo": "one",
                 "enabled": False,
-                "planner_provider_id": None,
                 "executor_provider_id": "e",
                 "review_cadence": 0,
             }
@@ -103,7 +109,7 @@ async def test_rpc_overrides_preserve_false_zero_and_inheritance(tmp_path):
         for bad in (
             {"enabled": 0},
             {"review_cadence": False},
-            {"planner_provider_id": 4},
+            {"executor_provider_id": 4},
             {"other": 1},
         ):
             with pytest.raises(RpcError):

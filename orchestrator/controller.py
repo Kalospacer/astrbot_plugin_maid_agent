@@ -123,8 +123,10 @@ class OrchestratorController:
         self.runner = runner
         self.config = config
         self.providers = {Phase.PLAN: planner, Phase.EXECUTION: executor}
+        planner_meta = getattr(planner, "meta", None)
+        planner_id = planner_meta().id if callable(planner_meta) else "main"
         self.roles = {
-            "planner": config.planner_provider_id,
+            "planner": planner_id,
             "executor": config.executor_provider_id,
         }
         self.max_steps = max(0, max_steps)

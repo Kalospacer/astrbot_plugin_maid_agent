@@ -24,7 +24,6 @@ SETTINGS_NS = "maid"
 
 SETTINGS_KEYS = {
     "orchestrator_enabled",
-    "orchestrator_planner_provider_id",
     "orchestrator_executor_provider_id",
     "orchestrator_review_cadence",
     "orchestrator_plan_tools",

@@ -11,7 +11,7 @@ from astrbot_plugin_maid_agent.orchestrator.store import EffectiveOrchestratorCo
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-CONFIG = EffectiveOrchestratorConfig(True, "p", "e", 2, ("new_mcp", "maid_agent"), ())
+CONFIG = EffectiveOrchestratorConfig(True, "e", 2, ("new_mcp", "maid_agent"), ())
 
 
 def tool(name):

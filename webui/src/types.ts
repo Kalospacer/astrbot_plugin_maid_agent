@@ -165,7 +165,6 @@ export interface OrchestratorOptions {
 export interface OrchestratorOverride {
   umo: string;
   enabled: boolean | null;
-  planner_provider_id: string | null;
   executor_provider_id: string | null;
   review_cadence: number | null;
 }

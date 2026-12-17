@@ -55,7 +55,6 @@ class DispatchRule:
 @dataclass(slots=True, frozen=True)
 class MaidModeConfig:
     orchestrator_enabled: bool = False
-    orchestrator_planner_provider_id: str = ""
     orchestrator_executor_provider_id: str = ""
     orchestrator_review_cadence: int = DEFAULT_ORCHESTRATOR_REVIEW_CADENCE
     orchestrator_plan_tools: tuple[str, ...] = DEFAULT_ORCHESTRATOR_PLAN_TOOLS
@@ -265,11 +264,10 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
     保证有旧配置时插件仍能启动；不做迁移，也不改变任何派发语义。
     """
     cfg = dict(config or {})
-    for key in ("orchestrator_planner_provider_id", "orchestrator_executor_provider_id"):
-        if not isinstance(cfg.get(key, ""), str):
-            if strict:
-                raise ConfigValidationError({key: "必须是提供商 ID。"})
-            cfg[key] = ""
+    if not isinstance(cfg.get("orchestrator_executor_provider_id", ""), str):
+        if strict:
+            raise ConfigValidationError({"orchestrator_executor_provider_id": "必须是提供商 ID。"})
+        cfg["orchestrator_executor_provider_id"] = ""
 
     if not strict:
         allowed = _tolerant_names(cfg, "allowed_agent_names", DEFAULT_ALLOWED_AGENT_NAMES, allow_empty=False)
@@ -289,7 +287,6 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
             memory = tuple(name for name in memory if name.casefold() in allowed_casefolded)
         return MaidModeConfig(
             orchestrator_enabled=_tolerant_bool(cfg, "orchestrator_enabled", False),
-            orchestrator_planner_provider_id=cfg.get("orchestrator_planner_provider_id", "").strip(),
             orchestrator_executor_provider_id=cfg.get("orchestrator_executor_provider_id", "").strip(),
             orchestrator_review_cadence=_tolerant_int(cfg, "orchestrator_review_cadence", DEFAULT_ORCHESTRATOR_REVIEW_CADENCE, minimum=0),
             orchestrator_plan_tools=_tolerant_names(cfg, "orchestrator_plan_tools", DEFAULT_ORCHESTRATOR_PLAN_TOOLS, allow_empty=True),
@@ -329,7 +326,6 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
         )
     return MaidModeConfig(
         orchestrator_enabled=_strict_bool(cfg, "orchestrator_enabled", False),
-        orchestrator_planner_provider_id=cfg.get("orchestrator_planner_provider_id", "").strip(),
         orchestrator_executor_provider_id=cfg.get("orchestrator_executor_provider_id", "").strip(),
         orchestrator_review_cadence=_strict_int(cfg, "orchestrator_review_cadence", DEFAULT_ORCHESTRATOR_REVIEW_CADENCE, minimum=0),
         orchestrator_plan_tools=_strict_names(cfg.get("orchestrator_plan_tools", DEFAULT_ORCHESTRATOR_PLAN_TOOLS), "orchestrator_plan_tools", allow_empty=True),

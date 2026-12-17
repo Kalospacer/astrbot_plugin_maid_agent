@@ -73,7 +73,6 @@ function ListInput(props: {
 }
 
 const PROVIDER_FIELDS = [
-  ["planner_provider_id", "规划模型"],
   ["executor_provider_id", "执行模型"],
 ] as const;
 
@@ -125,15 +124,13 @@ function OrchestratorOverrides({ settings }: { settings: SettingsNamespaceView }
   const value = draft ?? saved ?? {
     umo: key,
     enabled: null,
-    planner_provider_id: null,
     executor_provider_id: null,
     review_cadence: null,
   };
   const inherited = value.enabled === null && value.review_cadence === null
-    && value.planner_provider_id === null && value.executor_provider_id === null;
+    && value.executor_provider_id === null;
   const providerIds = options.providers.length ? options.providers
-    : settings.schema.properties?.orchestrator_planner_provider_id?.options ?? [];
-  const planner = value.planner_provider_id ?? global.orchestrator_planner_provider_id;
+    : settings.schema.properties?.orchestrator_executor_provider_id?.options ?? [];
   const executor = value.executor_provider_id ?? global.orchestrator_executor_provider_id;
 
   function selectUmo(next: string) {
@@ -216,8 +213,8 @@ function OrchestratorOverrides({ settings }: { settings: SettingsNamespaceView }
                     />
                   </label>
                 ))}
-                {Boolean(value.enabled ?? global.orchestrator_enabled) && (!planner || !executor || planner === executor) && (
-                  <span className={css.hint}>需选用两个不同的模型提供商，否则仍使用普通模式。</span>
+                {Boolean(value.enabled ?? global.orchestrator_enabled) && !executor && (
+                  <span className={css.hint}>需指定执行模型（规划模型跟随当前 AstrBot 主模型），否则仍使用普通模式。</span>
                 )}
                 <label className={css.field}>
                   <span className={css.label}>执行评审间隔（轮）</span>
@@ -256,7 +253,6 @@ function OrchestratorOverrides({ settings }: { settings: SettingsNamespaceView }
                 <span>{row.umo}</span>
                 <span className={css.hint}>
                   {row.enabled === null ? "继承开关" : row.enabled ? "开启" : "关闭"}
-                  {" · 规划 "}{row.planner_provider_id ?? "继承"}
                   {" · 执行 "}{row.executor_provider_id ?? "继承"}
                   {" · 评审 "}{row.review_cadence === null ? "继承" : row.review_cadence ? `每 ${row.review_cadence} 轮` : "关闭"}
                 </span>

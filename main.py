@@ -627,7 +627,6 @@ class MaidAgent(Star):
             "native_tool_whitelist": options,
             "orchestrator_plan_tools": phase_options,
             "orchestrator_exec_tools": phase_options,
-            "orchestrator_planner_provider_id": providers,
             "orchestrator_executor_provider_id": providers,
         }
         for schema in (_load_settings_schema(), getattr(self.config, "schema", None)):
@@ -674,9 +673,13 @@ class MaidAgent(Star):
         if not config.active:
             return
         providers = {p.meta().id: p for p in self.context.get_all_providers()}
-        planner = providers.get(config.planner_provider_id)
         executor = providers.get(config.executor_provider_id)
-        if planner is None or executor is None or planner is executor:
+        if executor is None:
+            return
+        planner = await self._resolve_main_planner(event)
+        if planner is None or planner is executor or planner.meta().id == executor.meta().id:
+            if planner is None and hasattr(event, "_extras"):
+                event._extras.pop(internal.LLM_ERROR_MESSAGE_EXTRA_KEY, None)
             return
         conf = self.context.get_config(umo=umo)
         settings = conf["provider_settings"]
@@ -799,6 +802,23 @@ class MaidAgent(Star):
                 await follow_up.finalize_follow_up_capture(
                     capture, activated=activated, consumed_marked=consumed
                 )
+
+    async def _resolve_main_planner(self, event):
+        selector = getattr(internal, "_select_provider", None)
+        if callable(selector):
+            return await selector(event, self.context)
+        selected_id = event.get_extra("selected_provider")
+        if isinstance(selected_id, str) and selected_id:
+            getter = getattr(self.context, "get_provider_by_id", None)
+            return getter(selected_id) if callable(getter) else None
+        async_getter = getattr(self.context, "get_using_provider_async", None)
+        if callable(async_getter):
+            try:
+                return await async_getter(umo=event.unified_msg_origin)
+            except ValueError:
+                return None
+        sync_getter = getattr(self.context, "get_using_provider", None)
+        return sync_getter(umo=event.unified_msg_origin) if callable(sync_getter) else None
 
     async def _build_orchestrated_request(self, event, cfg, planner):
         # In 4.28.0 build_main_agent collects media internally. 4.28.1 moves this
@@ -1283,22 +1303,30 @@ class MaidAgent(Star):
 
     @filter.command_group("orch")
     def orch(self):
-        """主会话编排：status / on / off / inherit / planner / executor / cadence / reset。"""
+        """主会话编排：status / on / off / inherit / executor / cadence / reset。"""
 
     def _orch_status(self, event) -> str:
         self._sync_config_from_store()
         local = self.orchestrator_store.get(event.unified_msg_origin)
         config = resolve_effective_orchestrator_config(self.maid_mode_config, local)
         available = set(provider_ids(self.context))
-        active = config.active and {config.planner_provider_id, config.executor_provider_id} <= available
+        using_getter = getattr(self.context, "get_using_provider", None)
+        using = using_getter(umo=event.unified_msg_origin) if callable(using_getter) else None
+        planner_id = using.meta().id if using is not None else ""
+        active = (
+            config.active
+            and config.executor_provider_id in available
+            and bool(planner_id)
+            and planner_id != config.executor_provider_id
+        )
         mode = "双模型" if active else "单模型"
         if config.enabled and not active:
-            mode += "（模型相同、未指定或不可用）"
+            mode += "（与主模型相同、未指定或不可用）"
         switch = "继承" if not local or local.enabled is None else "开启" if local.enabled else "关闭"
         cadence = f"{config.review_cadence} 轮" if config.review_cadence else "关闭"
         return (
             f"当前会话：{mode}，开关：{switch}\n"
-            f"规划：{config.planner_provider_id or '未指定'}\n"
+            f"规划（AstrBot 主模型）：{planner_id or '未指定'}\n"
             f"执行：{config.executor_provider_id or '未指定'}\n"
             f"周期评审：{cadence}"
         )
@@ -1334,11 +1362,6 @@ class MaidAgent(Star):
     @orch.command("inherit")
     async def orch_inherit(self, event):
         yield self._orch_change(event, enabled=None)
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @orch.command("planner")
-    async def orch_planner(self, event, value: str):
-        yield self._orch_change(event, planner_provider_id=None if value == "inherit" else value)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @orch.command("executor")

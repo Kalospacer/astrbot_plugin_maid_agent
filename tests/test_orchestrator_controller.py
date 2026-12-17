@@ -133,7 +133,7 @@ async def new_controller(planner_replies, execution_replies, *, cadence=1, max_s
     event = Event()
     planner = Provider("P", planner_replies)
     executor = Provider("E", execution_replies)
-    config = EffectiveOrchestratorConfig(True, "P", "E", cadence, (), ())
+    config = EffectiveOrchestratorConfig(True, "E", cadence, (), ())
     hooks = SimpleNamespace(
         on_agent_begin=AsyncMock(),
         on_agent_done=AsyncMock(),
@@ -270,13 +270,15 @@ def plugin_with_providers(planner, executor):
     plugin.config = {}
     plugin.maid_mode_config = MaidModeConfig(
         orchestrator_enabled=True,
-        orchestrator_planner_provider_id="P",
-        orchestrator_executor_provider_id="E",
+        orchestrator_executor_provider_id=executor.meta().id,
         hide_native_tools=True,
     )
     plugin.orchestrator_store = SimpleNamespace(get=lambda _umo: None)
     plugin.context = SimpleNamespace(
         get_all_providers=lambda: [planner, executor],
+        get_using_provider_async=AsyncMock(return_value=planner),
+        get_using_provider=lambda **_kwargs: planner,
+        get_provider_by_id=lambda pid: {"P": planner, "E": executor}.get(pid),
         get_config=lambda **_kwargs: {"provider_settings": {}},
         conversation_manager=SimpleNamespace(update_conversation=AsyncMock()),
     )
@@ -425,7 +427,7 @@ async def test_executor_context_window_uses_metadata_and_fallback(monkeypatch):
     executor_known = Provider("E-known", [answer("ok")])
     build = make_runner(event, planner)
     await build.reset_coro
-    cfg = EffectiveOrchestratorConfig(True, "P", "E-known", 5, (), ())
+    cfg = EffectiveOrchestratorConfig(True, "E-known", 5, (), ())
     seen_limits: list[int] = []
     ctrl = OrchestratorController(
         build.agent_runner, cfg, planner, executor_known, 12, fallback_max_context_tokens=65536
@@ -447,7 +449,7 @@ async def test_executor_context_window_uses_metadata_and_fallback(monkeypatch):
     executor_unknown = Provider("E-unknown", [answer("ok")])
     build2 = make_runner(event2, planner2)
     await build2.reset_coro
-    cfg2 = EffectiveOrchestratorConfig(True, "P", "E-unknown", 5, (), ())
+    cfg2 = EffectiveOrchestratorConfig(True, "E-unknown", 5, (), ())
     ctrl2 = OrchestratorController(
         build2.agent_runner, cfg2, planner2, executor_unknown, 12, fallback_max_context_tokens=65536
     )

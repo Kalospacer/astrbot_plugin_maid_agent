@@ -12,7 +12,6 @@ from ..harness.db import Database, dump, load
 @dataclass(frozen=True, slots=True)
 class OrchestratorOverride:
     enabled: bool | None = None
-    planner_provider_id: str | None = None
     executor_provider_id: str | None = None
     review_cadence: int | None = None
 
@@ -22,18 +21,25 @@ class OrchestratorOverride:
         value = self.review_cadence
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError("评审间隔必须是非负整数或 null。")
-        for field in ("planner_provider_id", "executor_provider_id"):
-            value = getattr(self, field)
-            if value is not None:
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError("请指定有效的提供商 ID，或用 null 继承全局配置。")
-                object.__setattr__(self, field, value.strip())
+        if self.executor_provider_id is not None:
+            if not isinstance(self.executor_provider_id, str) or not self.executor_provider_id.strip():
+                raise ValueError("请指定有效的提供商 ID，或用 null 继承全局配置。")
+            object.__setattr__(self, "executor_provider_id", self.executor_provider_id.strip())
+
+
+_OVERRIDE_FIELDS = frozenset({"enabled", "executor_provider_id", "review_cadence"})
+
+
+def _load_override(raw: str) -> OrchestratorOverride:
+    data = load(raw)
+    if not isinstance(data, dict):
+        return OrchestratorOverride()
+    return OrchestratorOverride(**{k: v for k, v in data.items() if k in _OVERRIDE_FIELDS})
 
 
 @dataclass(frozen=True, slots=True)
 class EffectiveOrchestratorConfig:
     enabled: bool
-    planner_provider_id: str
     executor_provider_id: str
     review_cadence: int
     plan_tools: tuple[str, ...]
@@ -41,12 +47,7 @@ class EffectiveOrchestratorConfig:
 
     @property
     def active(self) -> bool:
-        return bool(
-            self.enabled
-            and self.planner_provider_id
-            and self.executor_provider_id
-            and self.planner_provider_id != self.executor_provider_id
-        )
+        return bool(self.enabled and self.executor_provider_id)
 
 
 def resolve_effective_orchestrator_config(
@@ -55,8 +56,6 @@ def resolve_effective_orchestrator_config(
     local = override or OrchestratorOverride()
     return EffectiveOrchestratorConfig(
         enabled=global_cfg.orchestrator_enabled if local.enabled is None else local.enabled,
-        planner_provider_id=local.planner_provider_id
-        or global_cfg.orchestrator_planner_provider_id,
         executor_provider_id=local.executor_provider_id
         or global_cfg.orchestrator_executor_provider_id,
         review_cadence=(
@@ -87,7 +86,7 @@ class OrchestratorOverrideStore:
         row = self.db.execute(
             "SELECT value FROM orchestrator_overrides WHERE umo=?", (self._key(umo),)
         ).fetchone()
-        return OrchestratorOverride(**load(row[0])) if row else None
+        return _load_override(row[0]) if row else None
 
     def set(self, umo: str, override: OrchestratorOverride) -> None:
         if override == OrchestratorOverride():
@@ -104,7 +103,7 @@ class OrchestratorOverrideStore:
 
     def list_all(self) -> dict[str, OrchestratorOverride]:
         return {
-            key: OrchestratorOverride(**load(value))
+            key: _load_override(value)
             for key, value in self.db.execute(
                 "SELECT umo,value FROM orchestrator_overrides ORDER BY umo"
             )

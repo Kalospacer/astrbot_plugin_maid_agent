@@ -328,8 +328,11 @@ async def test_native_guards_do_not_take_over(flag):
 @pytest.mark.parametrize("mia", [True, False])
 async def test_native_delivery_final_hook_before_yield_and_stream(monkeypatch, mia):
     event = Event()
-    planner = Provider("P", [call("exit_plan_mode", 1, plan="go")])
-    executor = Provider("E", [answer("[SILENT]" if mia else "stream")])
+    planner = Provider(
+        "P",
+        [call("exit_plan_mode", 1, plan="go"), answer("[SILENT]" if mia else "stream")],
+    )
+    executor = Provider("E", [answer("LEAKED EXECUTOR REPORT")])
     plugin = plugin_with_providers(planner, executor)
     hooks = SimpleNamespace(
         on_agent_begin=AsyncMock(),
@@ -410,6 +413,10 @@ async def test_native_delivery_final_hook_before_yield_and_stream(monkeypatch, m
         "real",
     )
     assert "bound prompt" in json.dumps(planner.calls[0][0], default=str)
+    assert "LEAKED EXECUTOR REPORT" not in json.dumps(
+        plugin.context.conversation_manager.update_conversation.await_args.kwargs["history"],
+        ensure_ascii=False,
+    )
     assert event.call_llm
     event.stop_event.assert_not_called()
     event.send.assert_not_awaited()
@@ -444,7 +451,7 @@ async def test_executor_context_window_uses_metadata_and_fallback(monkeypatch):
 
     # 2) executor 未手填且不在 LLM_METADATAS，应回退到 fallback_max_context_tokens 而非 0
     event2 = Event()
-    planner2 = Provider("P", [call("exit_plan_mode", 1, plan="do")])
+    planner2 = Provider("P", [call("exit_plan_mode", 1, plan="do"), answer("done")])
     planner2.provider_config["max_context_tokens"] = 200000
     executor_unknown = Provider("E-unknown", [answer("ok")])
     build2 = make_runner(event2, planner2)
@@ -462,3 +469,40 @@ async def test_executor_context_window_uses_metadata_and_fallback(monkeypatch):
             break
     assert seen_limits2[0] == 200000
     assert 65536 in seen_limits2
+
+
+@pytest.mark.asyncio
+async def test_custom_prompts_and_executor_cannot_answer_directly():
+    event = Event()
+    planner = Provider("P", [call("exit_plan_mode", 1, plan="do work"), answer("michelle reply")])
+    executor = Provider("E", [answer("internal executor report")])
+    cfg = EffectiveOrchestratorConfig(
+        True,
+        "E",
+        5,
+        (),
+        (),
+        plan_prompt="CUSTOM PLAN PROMPT",
+        execution_prompt="CUSTOM EXEC PROMPT",
+    )
+    hooks = SimpleNamespace(
+        on_agent_begin=AsyncMock(),
+        on_agent_done=AsyncMock(),
+        on_tool_start=AsyncMock(),
+        on_tool_end=AsyncMock(),
+    )
+    build = make_runner(event, planner, hooks=hooks)
+    await build.reset_coro
+    ctrl = OrchestratorController(build.agent_runner, cfg, planner, executor, 12)
+    emitted = []
+    for _ in range(ctrl.max_steps + 1):
+        async for resp in ctrl.step():
+            if resp.type == "llm_result":
+                emitted.append(resp.data["chain"].get_plain_text())
+        if ctrl.done():
+            break
+    assert emitted == ["michelle reply"]
+    assert "CUSTOM PLAN PROMPT" in planner.calls[0][0][0]
+    assert "CUSTOM EXEC PROMPT" in executor.calls[0][0][0]
+    assert "<report>\ninternal executor report\n</report>" in planner.calls[1][0][-1]
+    hooks.on_agent_done.assert_awaited_once()

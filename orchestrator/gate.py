@@ -43,6 +43,8 @@ def _allowed(name: str, phase: Phase, config: EffectiveOrchestratorConfig) -> bo
         )
     if phase == Phase.PLAN:
         return name in config.plan_tools
+    if name == "send_message_to_user":
+        return False
     return not config.exec_tools or name in config.exec_tools
 
 
@@ -88,6 +90,11 @@ class OrchestratorGateToolExecutor(FunctionToolExecutor):
             return (
                 f"Plan mode is on, and {name} changes the workspace. Plan mode is read-only: "
                 "finish the plan and call exit_plan_mode with it; the execution model makes the changes."
+            )
+        if name == "send_message_to_user":
+            return (
+                "Execution mode cannot send messages to users directly. "
+                "Call enter_plan_mode with your findings so the planning model responds to the user."
             )
         return f"Plan mode is off, and {name} is not available in execution mode."
 

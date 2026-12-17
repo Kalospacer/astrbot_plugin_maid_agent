@@ -24,6 +24,7 @@ def test_dynamic_allowlists_are_isolated():
         "new_mcp",
         "tomorrow_plugin",
         "maid_agent",
+        "send_message_to_user",
         "maid_read",
         "maid_report",
         "enter_plan_mode",
@@ -38,7 +39,7 @@ def test_dynamic_allowlists_are_isolated():
     assert set(executor.names()) == {"new_mcp", "tomorrow_plugin", "maid_agent", "enter_plan_mode"}
     assert planner.get_tool("exit_plan_mode").parameters["required"] == ["plan"]
     assert executor.get_tool("enter_plan_mode").parameters["required"] == ["reason"]
-    assert len(tools) == 8
+    assert len(tools) == 9
     explicit = replace(CONFIG, plan_tools=(), exec_tools=("tomorrow_plugin", "maid_read"))
     assert filter_toolset_for_phase(tools, Phase.PLAN, explicit).names() == ["exit_plan_mode"]
     assert filter_toolset_for_phase(tools, Phase.EXECUTION, explicit).names() == [
@@ -69,7 +70,7 @@ async def test_physical_refusals_precede_dispatch():
     assert (await call(gate, "new_mcp")).isError
     state.handoff = None
     state.phase = Phase.EXECUTION
-    for name in ("exit_plan_mode", "new_mcp", "maid_report"):
+    for name in ("exit_plan_mode", "new_mcp", "maid_report", "send_message_to_user"):
         assert (await call(gate, name)).isError
     state.handback_pending = True
     result = await call(gate, "maid_agent")

@@ -28,6 +28,8 @@ SETTINGS_KEYS = {
     "orchestrator_review_cadence",
     "orchestrator_plan_tools",
     "orchestrator_exec_tools",
+    "orchestrator_plan_prompt",
+    "orchestrator_execution_prompt",
     "allowed_agent_names",
     "default_agent_name",
     "hide_native_tools",

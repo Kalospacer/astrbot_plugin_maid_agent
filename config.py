@@ -59,6 +59,8 @@ class MaidModeConfig:
     orchestrator_review_cadence: int = DEFAULT_ORCHESTRATOR_REVIEW_CADENCE
     orchestrator_plan_tools: tuple[str, ...] = DEFAULT_ORCHESTRATOR_PLAN_TOOLS
     orchestrator_exec_tools: tuple[str, ...] = ()
+    orchestrator_plan_prompt: str = ""
+    orchestrator_execution_prompt: str = ""
     allowed_agent_names: tuple[str, ...] = DEFAULT_ALLOWED_AGENT_NAMES
     default_agent_name: str = DEFAULT_MAID_AGENT_NAME
     hide_native_tools: bool = True
@@ -264,10 +266,15 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
     保证有旧配置时插件仍能启动；不做迁移，也不改变任何派发语义。
     """
     cfg = dict(config or {})
-    if not isinstance(cfg.get("orchestrator_executor_provider_id", ""), str):
-        if strict:
-            raise ConfigValidationError({"orchestrator_executor_provider_id": "必须是提供商 ID。"})
-        cfg["orchestrator_executor_provider_id"] = ""
+    for key, err in (
+        ("orchestrator_executor_provider_id", "必须是提供商 ID。"),
+        ("orchestrator_plan_prompt", "必须是字符串。"),
+        ("orchestrator_execution_prompt", "必须是字符串。"),
+    ):
+        if not isinstance(cfg.get(key, ""), str):
+            if strict:
+                raise ConfigValidationError({key: err})
+            cfg[key] = ""
 
     if not strict:
         allowed = _tolerant_names(cfg, "allowed_agent_names", DEFAULT_ALLOWED_AGENT_NAMES, allow_empty=False)
@@ -291,6 +298,8 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
             orchestrator_review_cadence=_tolerant_int(cfg, "orchestrator_review_cadence", DEFAULT_ORCHESTRATOR_REVIEW_CADENCE, minimum=0),
             orchestrator_plan_tools=_tolerant_names(cfg, "orchestrator_plan_tools", DEFAULT_ORCHESTRATOR_PLAN_TOOLS, allow_empty=True),
             orchestrator_exec_tools=_tolerant_names(cfg, "orchestrator_exec_tools", (), allow_empty=True),
+            orchestrator_plan_prompt=cfg.get("orchestrator_plan_prompt", "").strip(),
+            orchestrator_execution_prompt=cfg.get("orchestrator_execution_prompt", "").strip(),
             allowed_agent_names=allowed,
             default_agent_name=default_name,
             hide_native_tools=_tolerant_bool(cfg, "hide_native_tools", True),
@@ -330,6 +339,8 @@ def load_maid_mode_config(config: Mapping[str, Any] | None = None, *, strict: bo
         orchestrator_review_cadence=_strict_int(cfg, "orchestrator_review_cadence", DEFAULT_ORCHESTRATOR_REVIEW_CADENCE, minimum=0),
         orchestrator_plan_tools=_strict_names(cfg.get("orchestrator_plan_tools", DEFAULT_ORCHESTRATOR_PLAN_TOOLS), "orchestrator_plan_tools", allow_empty=True),
         orchestrator_exec_tools=_strict_names(cfg.get("orchestrator_exec_tools", ()), "orchestrator_exec_tools", allow_empty=True),
+        orchestrator_plan_prompt=cfg.get("orchestrator_plan_prompt", "").strip(),
+        orchestrator_execution_prompt=cfg.get("orchestrator_execution_prompt", "").strip(),
         allowed_agent_names=allowed,
         default_agent_name=default_name,
         hide_native_tools=_strict_bool(cfg, "hide_native_tools", True),

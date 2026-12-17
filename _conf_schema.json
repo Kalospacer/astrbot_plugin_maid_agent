@@ -35,6 +35,18 @@
     "default": [],
     "options": []
   },
+  "orchestrator_plan_prompt": {
+    "description": "规划阶段提示词",
+    "hint": "追加给规划模型（AstrBot 主模型）的编排指令，可根据 astrmia 等插件习惯自定义；留空使用内置 AGY 默认提示词。",
+    "type": "text",
+    "default": ""
+  },
+  "orchestrator_execution_prompt": {
+    "description": "执行阶段提示词",
+    "hint": "追加给执行模型的阶段指令；执行模型不会直接向用户发消息，完成后通过 enter_plan_mode 交回规划模型收口。留空使用内置默认提示词。",
+    "type": "text",
+    "default": ""
+  },
   "allowed_agent_names": {
     "description": "允许调度的子智能体白名单",
     "hint": "此列表同时决定默认子智能体和控制台可选的子智能体。模型工具不要求填写名称。",

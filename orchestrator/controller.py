@@ -89,7 +89,9 @@ class _TurnHooks:
 
     async def on_agent_done(self, run_context, llm_response):
         owner = self.controller
-        if owner.must_continue() and not owner.runner.was_aborted():
+        if (
+            owner.state.phase == Phase.EXECUTION or owner.must_continue()
+        ) and not owner.runner.was_aborted():
             return
         await owner.agent_hooks.on_agent_done(run_context, llm_response)
 
@@ -160,7 +162,11 @@ class OrchestratorController:
         self.req.func_tool = (
             None if summarize else filter_toolset_for_phase(self.original_tools, phase, self.config)
         )
-        instruction = prompts.PLAN if phase == Phase.PLAN else prompts.EXECUTION
+        instruction = (
+            (self.config.plan_prompt or prompts.PLAN)
+            if phase == Phase.PLAN
+            else (self.config.execution_prompt or prompts.EXECUTION)
+        )
         self.req.system_prompt = f"{self.base_prompt}\n\n{instruction}".strip()
         messages = self.run_context.messages
         if messages and messages[0].role == "system":
@@ -217,7 +223,9 @@ class OrchestratorController:
             self.phase_stats[phase] = AgentStats(start_time=time.time())
         self.runner.stats = self.phase_stats[phase]
         async for response in self.runner.step():
-            if response.type in {"llm_result", "streaming_delta"} and self.must_continue():
+            if response.type in {"llm_result", "streaming_delta", "agent_stats"} and (
+                phase == Phase.EXECUTION or self.must_continue()
+            ):
                 continue
             yield response
 
@@ -227,7 +235,15 @@ class OrchestratorController:
             self.finished = True
             self.proxy.drain(consume=False)
             return
-        if self.runner.done() and not self.must_continue():
+        if phase == Phase.EXECUTION and self.runner.done():
+            # 执行模型绝不能直接结束对话面向用户说话；强制收回并交回规划模型收口。
+            if self.run_context.messages and self.run_context.messages[-1].role == "assistant":
+                self.run_context.messages[-1]._no_save = True
+            self.runner.final_llm_resp = None
+            if self.state.handoff is None:
+                text = (final.completion_text if final and final.completion_text else "").strip()
+                self.state.handoff = text or "Execution finished without explicit handback."
+        elif self.runner.done() and not self.must_continue():
             self.finished = True
             return
         if self.proxy.pending and phase == Phase.PLAN:

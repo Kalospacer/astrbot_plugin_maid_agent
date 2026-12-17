@@ -53,7 +53,7 @@ HANDBACK = """[plan review] Plan mode is on: this turn runs on {planner}. {execu
 Review the execution so far against the plan (and against the user's new message, if there is one): read files or run observing commands if you need to check. Then do exactly one of:
 - Execution is on track, or the question has an answer: hand back with `exit_plan_mode` and the remaining steps (it can be short), noting what is already done; the next turn runs on {executor}, which picks up where it left off.
 - Execution has drifted or the plan was wrong: hand back with `exit_plan_mode` and a revised plan that says what to undo, what to do instead, and how to verify it.
-- The task is complete and verified, or the user asked to stop: report that to the user and stop.
+- The task is complete and verified, or the user asked to stop: finish the turn appropriately for the user (or stay silent if instructed) and stop.
 Do not carry out the plan yourself; that is {executor}'s job.
 
 Report from {executor}:

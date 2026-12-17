@@ -44,6 +44,8 @@ class EffectiveOrchestratorConfig:
     review_cadence: int
     plan_tools: tuple[str, ...]
     exec_tools: tuple[str, ...]
+    plan_prompt: str = ""
+    execution_prompt: str = ""
 
     @property
     def active(self) -> bool:
@@ -65,6 +67,8 @@ def resolve_effective_orchestrator_config(
         ),
         plan_tools=global_cfg.orchestrator_plan_tools,
         exec_tools=global_cfg.orchestrator_exec_tools,
+        plan_prompt=global_cfg.orchestrator_plan_prompt,
+        execution_prompt=global_cfg.orchestrator_execution_prompt,
     )
 
 

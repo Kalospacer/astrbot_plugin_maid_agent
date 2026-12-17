@@ -558,12 +558,12 @@ export function SettingsDialog(props: { open: boolean; onClose: () => void }) {
                             aria-describedby={meta.hint ? hintId : undefined}
                             onChange={(e) => setDraft({ ...value, [key]: Number(e.target.value) })}
                           />
-                        ) : key === "dispatch_prompt_template" ? (
+                        ) : key === "dispatch_prompt_template" || meta.type === "text" || key.endsWith("_prompt") ? (
                           <textarea
                             id={inputId}
                             className={css.textarea}
                             value={String(current ?? "")}
-                            rows={4}
+                            rows={key === "dispatch_prompt_template" ? 4 : 6}
                             aria-describedby={meta.hint ? hintId : undefined}
                             onChange={(e) => setDraft({ ...value, [key]: e.target.value })}
                           />
